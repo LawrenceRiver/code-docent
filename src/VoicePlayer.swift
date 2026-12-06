@@ -42,7 +42,7 @@ if [4,5].contains(CommandLine.arguments.count) && CommandLine.arguments[1] == "s
     }
     RunLoop.main.run()
 }
-guard [2,3,4].contains(CommandLine.arguments.count) else { exit(4) }
+guard [2,3,4,5].contains(CommandLine.arguments.count) else { exit(4) }
 
 let delegate = Playback()
 let player = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -53,8 +53,23 @@ if CommandLine.arguments.count>=3 {
     syncVolume()
     Timer.scheduledTimer(withTimeInterval:0.04,repeats:true){_ in syncVolume()}
 }
+if CommandLine.arguments.count == 5 {
+    let setting = URL(fileURLWithPath: CommandLine.arguments[4])
+    let applied = URL(fileURLWithPath: CommandLine.arguments[3]).deletingLastPathComponent().appendingPathComponent("applied-rate")
+    player.enableRate = true
+    var lastRate: Float?
+    func syncRate() {
+        let rate = (try? String(contentsOf: setting, encoding: .utf8)).flatMap(Float.init) ?? 1
+        guard [0.75, 1, 1.25, 1.5, 2].contains(rate), rate != lastRate else { return }
+        player.rate = rate
+        lastRate = rate
+        try? Data("\(player.rate) \(player.currentTime)".utf8).write(to: applied, options: .atomic)
+    }
+    syncRate()
+    Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { _ in syncRate() }
+}
 guard player.play() else { exit(3) }
-if CommandLine.arguments.count==4 {
+if CommandLine.arguments.count>=4 {
     try Data("started".utf8).write(to:URL(fileURLWithPath:CommandLine.arguments[3]),options:.atomic)
 }
 RunLoop.main.run()

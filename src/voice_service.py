@@ -20,6 +20,8 @@ def unpack(result):
     return json.loads(result["content"][0]["text"])
 
 
+PLAYBACK_RATES = ("0.75", "1", "1.25", "1.5", "2")
+
 MANDARIN_VOICE = "com.apple.voice.compact.zh-CN.Tingting"
 
 
@@ -66,6 +68,11 @@ class Narrator:
         self.voice = self.base/"voice"
         self.child = self.temp = None
         self.mute_file=self.base/"voice-muted"
+        self.rate_file = self.base/"voice-rate"
+        self.rate = self.rate_file.read_text() if self.rate_file.exists() else "1"
+        if self.rate not in PLAYBACK_RATES:
+            self.rate = "1"
+            self.rate_file.unlink(missing_ok=True)
         self.phase = "idle"
         self.token = ""
         self.finished = 0
@@ -181,7 +188,7 @@ class Narrator:
             raise ValueError(self.phase+" failed with exit "+str(self.child.returncode))
         if self.phase=="synthesizing":
             self.confirm(q)
-            self.child = subprocess.Popen([str(self.voice/"player"),str(self.audio),str(self.mute_file),str(Path(self.temp.name)/"started")],stdout=subprocess.PIPE)
+            self.child = subprocess.Popen([str(self.voice/"player"),str(self.audio),str(self.mute_file),str(Path(self.temp.name)/"started"),str(self.rate_file)],stdout=subprocess.PIPE)
             self.phase = "playing"
             if len(q["items"])>1:
                 item=q["items"][1]
@@ -206,6 +213,17 @@ class Narrator:
     def control(self, action, index, expected=None):
         narrate_previous=action in {"讲前一条","上一条","再讲上一条","speak_previous"}
         if narrate_previous:action="previous"
+        if action in {"set_rate", "cycle_rate"}:
+            if expected and self.queue()["token"] != expected:
+                raise ValueError("Stale playback speed request")
+            rate = index if action == "set_rate" else PLAYBACK_RATES[(PLAYBACK_RATES.index(self.rate)+1) % len(PLAYBACK_RATES)]
+            if rate not in PLAYBACK_RATES:
+                raise ValueError("Choose a supported playback speed")
+            temp = self.rate_file.with_suffix(".tmp")
+            temp.write_text(rate)
+            os.replace(temp, self.rate_file)
+            self.rate = rate
+            return self.status()
         if action in {"mute","unmute"}:
             if expected and self.queue()["token"]!=expected:raise ValueError("Stale mute request")
             if action=="mute":self.mute_file.touch(mode=0o600)
@@ -261,7 +279,7 @@ class Narrator:
         except (FileNotFoundError,KeyError,ValueError):
             pass
         started=bool(self.phase=="playing" and self.temp and (Path(self.temp.name)/"started").is_file())
-        return dict(cue_token=self.token if self.phase in {"playing","synthesizing"} else "",audio_started=started,surface=surface,phase=self.phase,muted=self.mute_file.exists(),engine=self.engine,locale="zh-CN",completed_callbacks=self.finished,prefetch_hits=self.prefetch_hits,error=self.error)
+        return dict(cue_token=self.token if self.phase in {"playing","synthesizing"} else "",audio_started=started,surface=surface,phase=self.phase,playback_rate=float(self.rate),muted=self.mute_file.exists(),engine=self.engine,locale="zh-CN",completed_callbacks=self.finished,prefetch_hits=self.prefetch_hits,error=self.error)
 
 
 def server(lens):
@@ -296,11 +314,11 @@ def server(lens):
                 muted=narrator.mute_file.exists()
                 from docent import previous_block
                 back=bool(token and previous_block(narrator.queue()) is not None)
-                if button_state!=(transport,token,muted,back):
-                    button_state=transport,token,muted,back
+                if button_state!=(transport,token,muted,back,narrator.rate):
+                    button_state=transport,token,muted,back,narrator.rate
                     record=lens.inbox/"voice-button.json"
                     tmp=record.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(dict(action=transport,token=token,back="yes" if back else "no",muted="yes" if muted else "no")))
+                    tmp.write_text(json.dumps(dict(action=transport,token=token,rate=narrator.rate,back="yes" if back else "no",muted="yes" if muted else "no")))
                     os.replace(tmp,record)
                 try:
                     conn,_=sock.accept()

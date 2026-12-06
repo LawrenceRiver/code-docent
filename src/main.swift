@@ -164,6 +164,13 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             button.target=self;button.action=#selector(transportClick(_:))
             container.addSubview(button);controls.append(button)
         }
+        let rateButton=NSButton(title:"1×",target:self,action:#selector(transportClick(_:)))
+        rateButton.frame=NSRect(x:2,y:249,width:44,height:35)
+        for button in controls.dropFirst() {button.frame.origin.y -= 39}
+        rateButton.tag=5;rateButton.isBordered=false
+        rateButton.font = .monospacedDigitSystemFont(ofSize:12,weight:.semibold)
+        rateButton.contentTintColor = .white
+        container.addSubview(rateButton);controls.append(rateButton)
         pointsScroll.frame=NSRect(x:52,y:184,width:220,height:145)
         pointsScroll.hasVerticalScroller=true;pointsScroll.drawsBackground=false
         keywords.frame=NSRect(x:58,y:138,width:208,height:42);keywords.font = .systemFont(ofSize:13)
@@ -217,6 +224,10 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             if let path=media?["image"] as? String,path.hasPrefix("/") {exampleImage.image=NSImage(contentsOfFile:path)}
             exampleImage.setAccessibilityLabel(media?["alt"] as? String)
         }
+        let rate=state?["rate"] ?? "1"
+        controls[5].title=rate+"×"
+        controls[5].toolTip="切换讲解倍速（当前 "+rate+" 倍）"
+        controls[5].setAccessibilityLabel(controls[5].toolTip)
         let pause=transportAction=="pause"
         controls[0].image=NSImage(systemSymbolName:pause ? "pause.fill":"play.fill",accessibilityDescription:nil)
         controls[0].toolTip=pause ? "暂停讲解":(transportAction=="replay" ? "重讲当前块":"从当前句继续");controls[0].setAccessibilityLabel(controls[0].toolTip)
@@ -234,7 +245,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     @objc func transportClick(_ button:NSButton){
         guard transportProcess?.isRunning != true,!transportToken.isEmpty,
               let path=Bundle.main.path(forResource:"voice_button",ofType:"py") else{return}
-        let actions=[transportAction=="pause" ? "question":(transportAction=="replay" ? "jump":"resume"),"previous","skip_block","skip_page",controls[4].toolTip=="取消讲解静音" ? "unmute":"mute"]
+        let actions=[transportAction=="pause" ? "question":(transportAction=="replay" ? "jump":"resume"),"previous","skip_block","skip_page",controls[4].toolTip=="取消讲解静音" ? "unmute":"mute","cycle_rate"]
         let action=actions[button.tag]
         sendTransport(action,index:action=="jump" ? String(selectedPoint):"",path:path)
     }

@@ -1,4 +1,5 @@
 """Silent macOS playback test using the real player and an isolated source-only queue."""
+import argparse
 import json
 from pathlib import Path
 import shutil
@@ -16,6 +17,9 @@ from voice_service import Narrator
 
 def main():
     installed=Path.home()/"Library/Application Support/TeachingLens/voice/player"
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--player",type=Path,default=installed)
+    installed=parser.parse_args().player.resolve()
     with tempfile.TemporaryDirectory() as folder:
         base=Path(folder)
         voice=base/"voice";voice.mkdir()
@@ -38,7 +42,7 @@ def main():
             tmp=tempfile.TemporaryDirectory(dir=voice)
             wav=Path(tmp.name)/"silent.wav"
             with wave.open(str(wav),"wb") as out:
-                out.setparams((1,2,16000,0,"NONE",""));out.writeframes(bytes(16000))
+                out.setparams((1,2,16000,0,"NONE",""));out.writeframes(bytes(64000))
             return tmp,wav,"silent fixture",subprocess.Popen(["/usr/bin/true"])
         narrator.synthesize=silent
         scenes=[dict(function=key,start=6,end=7,phase="block",speech="一段。",page=page,block=block)
@@ -53,13 +57,26 @@ def main():
         prepare()
         narrator.control("mute","");narrator.control("start","")
         wait_for(lambda:narrator.phase=="playing")
+        wait_for(lambda:narrator.status()["audio_started"])
+        def applied():
+            path=Path(narrator.temp.name)/"applied-rate"
+            return tuple(map(float,path.read_text().split())) if path.exists() else ()
+        wait_for(lambda:applied() and applied()[0]==1)
+        time.sleep(.25)
+        same_player=narrator.child
+        narrator.control("set_rate","2")
+        wait_for(lambda:applied()[0]==2)
+        assert applied()[1]>.15 and same_player is narrator.child
         narrator.control("question","")
+        narrator.control("set_rate","0.75")
+        assert narrator.phase=="paused" and narrator.child is None
         narrator.control("skip_block","")
         assert narrator.phase=="paused" and narrator.queue()["items"][0]["index"]==2
         narrator.control("unmute","")
         assert narrator.phase=="paused"
         narrator.control("resume","")
         wait_for(lambda:narrator.phase=="playing")
+        wait_for(lambda:applied() and applied()[0]==0.75)
         narrator.control("skip_page","")
         assert narrator.queue()["items"][0]["index"]==3
         wait_for(lambda:narrator.phase=="playing")
@@ -87,6 +104,7 @@ def main():
         assert old!=narrator.token
         narrator.control("skip_page","")
         wait_for(lambda:narrator.phase=="finished")
+        assert narrator.status()["playback_rate"]==0.75
         assert narrator.finished==2 and narrator.prefetch_hits>=1 and narrator.status()["muted"]
         print("Two real delegate completions, paused block skip, playing page skip, mute, and cache handoff; no UI calls.")
 
