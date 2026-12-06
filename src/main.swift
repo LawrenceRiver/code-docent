@@ -165,11 +165,49 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         frozen=source;frozenFrame=frame;currentZoom=zoom;lastRenderZoom=zoom
         img.imageScaling = .scaleNone;img.image=NSImage(cgImage:pixels,size:frame.size)
     }
+    var comparison:NSStackView?
+    var contextZoom:CGFloat {
+        let saved=(try? Data(contentsOf:inbox.appendingPathComponent("context-zoom.json"))).flatMap{try? JSONDecoder().decode(CGFloat.self,from:$0)}
+        return saved ?? zoom
+    }
+    func clearComparison(){
+        comparison?.removeFromSuperview();comparison=nil
+        panel.ignoresMouseEvents=true
+    }
+    func showNeighbors(_ payload:String){
+        guard let data=payload.data(using:.utf8),let panes=try? JSONDecoder().decode([[String:String]].self,from:data),panes.count==3,let glass=panel.contentView else{return}
+        clearComparison()
+        let origin=overviewOrigin ?? ((try? Data(contentsOf:inbox.appendingPathComponent("teaching-origin.json"))).flatMap{try? JSONDecoder().decode(CGPoint.self,from:$0)}) ?? panel.frame.origin
+        setFrame(CGRect(origin:origin,size:CGSize(width:914,height:914)))
+        let stack=NSStackView(frame:glass.bounds.insetBy(dx:16,dy:16))
+        stack.orientation = .vertical;stack.spacing=7;stack.distribution = .fillEqually
+        stack.autoresizingMask=[.width,.height]
+        for pane in panes {
+            let group=NSStackView();group.orientation = .vertical;group.alignment = .leading;group.spacing=3
+            let label=NSTextField(labelWithString:pane["title"] ?? "");label.font = .boldSystemFont(ofSize:13)
+            label.textColor = .white;label.drawsBackground=true;label.backgroundColor = .darkGray
+            let scroll=NSScrollView();scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true
+            let text=NSTextView(frame:CGRect(x:0,y:0,width:stack.bounds.width,height:0))
+            text.font = .monospacedSystemFont(ofSize:14,weight:.regular);text.textColor = .white
+            text.backgroundColor=NSColor(calibratedWhite:0.12,alpha:1)
+            text.isEditable=false;text.isVerticallyResizable=true;text.autoresizingMask=[.width]
+            text.textContainer?.widthTracksTextView=true;text.string=pane["code"] ?? ""
+            scroll.documentView=text;group.addArrangedSubview(label);group.addArrangedSubview(scroll)
+            stack.addArrangedSubview(group)
+            group.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
+            scroll.widthAnchor.constraint(equalTo:group.widthAnchor).isActive=true
+            text.scrollRangeToVisible(NSRange(location:0,length:0))
+        }
+        glass.addSubview(stack);comparison=stack;panel.ignoresMouseEvents=false
+        if !panel.isVisible{panel.orderFrontRegardless()}
+        glass.layoutSubtreeIfNeeded();panel.displayIfNeeded();status="three definitions visible"
+    }
     func commitScene(_ options:String,reply:URL){
         func finish(_ text:String){try? Data(text.utf8).write(to:reply,options:.atomic);lessonBusy=false}
         guard let d=options.data(using:.utf8),let geometry=try? JSONSerialization.jsonObject(with:d) as? [String:[CGFloat]],
               let bounds=geometry["bounds"],let data=try? Data(contentsOf:inbox.appendingPathComponent("lesson.png")),
               let source=CIImage(data:data) else{finish("Invalid teaching frame");return}
+        clearComparison()
         let baseURL=inbox.appendingPathComponent("teaching-origin.json")
         let saved=(try? Data(contentsOf:baseURL)).flatMap{try? JSONDecoder().decode(CGPoint.self,from:$0)}
         var origin=overviewOrigin ?? saved ?? panel.frame.origin
@@ -179,10 +217,14 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         overviewOrigin=origin
         try? JSONEncoder().encode(origin).write(to:baseURL,options:.atomic)
         let base=CGRect(origin:origin,size:CGSize(width:914,height:914))
+        let initialZoom=zoom
+        let normalZoom=contextZoom
+        let targetZoom=bounds.count==4 ? min(8,normalZoom*1.25) : normalZoom
+        try? JSONEncoder().encode(normalZoom).write(to:inbox.appendingPathComponent("context-zoom.json"),options:.atomic)
         var target=base
         if bounds.count==4 {
             let mid=CGPoint(x:base.minX+bounds[0]+bounds[2]/2,y:base.maxY-bounds[1]-bounds[3]/2)
-            let w=ceil(bounds[2]*zoom+16+2*band),h=ceil(bounds[3]*zoom+16+2*band)
+            let w=ceil(bounds[2]*targetZoom+16+2*band),h=ceil(bounds[3]*targetZoom+16+2*band)
             target=CGRect(x:round(mid.x-w/2),y:round(mid.y-h/2),width:w,height:h)
         }
         let start=panel.frame,begin=ProcessInfo.processInfo.systemUptime
@@ -197,7 +239,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         }
         if !panel.isVisible{panel.orderFrontRegardless()}
         func complete(){
-            display(target);panel.displayIfNeeded()
+            zoom=targetZoom;display(target);panel.displayIfNeeded()
             let density=source.extent.width/914
             let crop=target.offsetBy(dx:-base.minX,dy:-base.minY).applying(CGAffineTransform(scaleX:density,y:density))
             if let raw=optics.context.pngRepresentation(of:source.clampedToExtent().cropped(to:crop),format:.RGBA8,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!) {
@@ -212,6 +254,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             if t>=1 {timer.invalidate();complete();return}
             let a=t*t*(3-2*t)
             func mix(_ x:CGFloat,_ y:CGFloat)->CGFloat{x+(y-x)*a}
+            self.zoom=mix(initialZoom,targetZoom)
             display(CGRect(x:mix(start.minX,target.minX),y:mix(start.minY,target.minY),width:mix(start.width,target.width),height:mix(start.height,target.height)))
         }}
     }
@@ -342,7 +385,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
                 let hit=NSWindow.windowNumber(at:center,belowWindowWithWindowNumber:0)
                 let rimHit=NSWindow.windowNumber(at:NSPoint(x:center.x,y:panel.frame.maxY-6),belowWindowWithWindowNumber:0)
                 let strips=(panel.childWindows ?? []).map{$0.windowNumber}
-                result="pinHover=\(self.strips.contains{($0.contentView as? DragStrip)?.overPin==true}) stripLevels=\(self.strips.map{$0.level.rawValue}) collection=\(panel.collectionBehavior.rawValue) stripFlags=\(self.strips.map{$0.collectionBehavior.rawValue}) stripsMatch=\(self.strips.allSatisfy{$0.collectionBehavior==panel.collectionBehavior}) allSpaces=\(panel.collectionBehavior.contains(.canJoinAllSpaces)) moveToActive=\(panel.collectionBehavior.contains(.moveToActiveSpace)) fullScreenAux=\(panel.collectionBehavior.contains(.fullScreenAuxiliary)) centerHitsLens=\(hit==panel.windowNumber || strips.contains(hit)) rimHitsStrip=\(strips.contains(rimHit)) screen=\(panel.screen?.frame ?? .zero) frame=\(panel.frame) activeSpace=\(panel.isOnActiveSpace) occlusionVisible=\(panel.occlusionState.contains(.visible)) layer=\(panel.level.rawValue) clickThrough=\(panel.ignoresMouseEvents) captureAllowed=\(CGPreflightScreenCaptureAccess()) systemButtons=\(buttons.compactMap {panel.standardWindowButton($0)}.count) visible=\(panel.isVisible) children=\(view.subviews.map { String(describing:type(of:$0)) }) center alpha " + String(Double(rep.colorAt(x:rep.pixelsWide/2,y:rep.pixelsHigh/2)?.alphaComponent ?? -1))
+                result="zoom=\(zoom) comparison=\(comparison?.arrangedSubviews.count ?? 0) pinHover=\(self.strips.contains{($0.contentView as? DragStrip)?.overPin==true}) stripLevels=\(self.strips.map{$0.level.rawValue}) collection=\(panel.collectionBehavior.rawValue) stripFlags=\(self.strips.map{$0.collectionBehavior.rawValue}) stripsMatch=\(self.strips.allSatisfy{$0.collectionBehavior==panel.collectionBehavior}) allSpaces=\(panel.collectionBehavior.contains(.canJoinAllSpaces)) moveToActive=\(panel.collectionBehavior.contains(.moveToActiveSpace)) fullScreenAux=\(panel.collectionBehavior.contains(.fullScreenAuxiliary)) centerHitsLens=\(hit==panel.windowNumber || strips.contains(hit)) rimHitsStrip=\(strips.contains(rimHit)) screen=\(panel.screen?.frame ?? .zero) frame=\(panel.frame) activeSpace=\(panel.isOnActiveSpace) occlusionVisible=\(panel.occlusionState.contains(.visible)) layer=\(panel.level.rawValue) clickThrough=\(panel.ignoresMouseEvents) captureAllowed=\(CGPreflightScreenCaptureAccess()) systemButtons=\(buttons.compactMap {panel.standardWindowButton($0)}.count) visible=\(panel.isVisible) children=\(view.subviews.map { String(describing:type(of:$0)) }) center alpha " + String(Double(rep.colorAt(x:rep.pixelsWide/2,y:rep.pixelsHigh/2)?.alphaComponent ?? -1))
             }
             try? Data(result.utf8).write(to:file.deletingPathExtension().appendingPathExtension("reply"),options:.atomic)
             try? fm.removeItem(at:file)
@@ -351,6 +394,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     @objc func changed(){revision += 1;rememberPlacement();status=String(format:"%.2f×",zoom)}
     @objc func command(_ n:Notification){guard let a=n.userInfo?["args"] as? [String],let op=a.first else{return}
         switch op {
+        case "lesson_neighbors":if a.count==2 {showNeighbors(a[1])}
         case "annotate":
             guard a.count==2,let data=a[1].data(using:.utf8),let boxes=try? JSONDecoder().decode([[CGFloat]].self,from:data) else{return}
             ink.boxes=boxes
@@ -370,6 +414,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
                 status="已显示静态局部"
             }
         case "hide","close":
+            clearComparison()
             frozen=nil;img.image=nil;ink.boxes=[]
             picks.forEach{$0.orderOut(nil)}
             picks=[]
@@ -385,7 +430,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             panel.contentView?.layer?.add(pulse,forKey:"locate")
             status="已显示"
         case "note":status="镜片文字显示已关闭"
-        case "zoom":if a.count==2,let v=Double(a[1]),(1...8).contains(v){zoom=v;changed()}
+        case "zoom":if a.count==2,let v=Double(a[1]),(1...8).contains(v){zoom=v;try? JSONEncoder().encode(v).write(to:inbox.appendingPathComponent("context-zoom.json"),options:.atomic);changed()}
         case "select":pick()
         case "frame","region":
             let v=a.dropFirst().compactMap(Double.init);guard v.count==4,v.allSatisfy({$0.isFinite}),let primary=NSScreen.screens.first else{return}
@@ -411,7 +456,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     func lock(_ r:CGRect,_ s:NSScreen){guard let id=s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else{return};display=id.uint32Value;region=r;filter=nil;revision += 1;transition(to:r.offsetBy(dx:s.frame.minX,dy:s.frame.minY).insetBy(dx:-band,dy:-band));status="已锁定区域"}
 
     func refresh() async {
-        if lessonBusy{return}
+        if lessonBusy || comparison != nil{return}
         if let source=frozen {
             if panel.frame != frozenFrame {frozen=nil;img.image=nil;ink.boxes=[]}
             else {

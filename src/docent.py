@@ -18,6 +18,8 @@ TOOLS = {
     "c_open": ("Start C mode. Read C sources, headers and example data, resolve main and project definitions. Show all of main, then wait. Use returned evidence to author a short Chinese opening (purpose, inputs, result and one verified example), semantic blocks, a project-function recap and individual definitions via c_plan.", {"project": TEXT}),
     "c_bind": ("Bind real editor captures to indexed functions. views is JSON keyed by file:function. Each entry has image (local PNG crop before magnification), anchor (absolute line number), center (that row center y), x (column zero), advance and pitch; coordinates in logical points of the 914-square source crop. Show main after binding.", {"views": TEXT}),
     "c_plan": ("Install project-specific narration, leaving the overview visible. JSON array of scenes {phase, function, start, end, speech, symbol?}. Phases in order: overview, block(s), recap, definition(s). Lines are absolute and inclusive. Use file:function for ambiguous names. Describe business outcomes and distinguish typedefs, enum values, project functions and library calls.", {"scenes": TEXT}),
+    "c_neighbors": ("Show three real C definitions simultaneously without advancing. Supply names as a JSON array of three names, one anchor name, or [] for the current function. Adjacent definitions use file order (main file first, remaining paths sorted), then declaration line. Edges backfill. Return via c_view(context).", {"names":TEXT}),
+    "c_view": ("Only for an explicit detail request: focus zooms into this scene; context restores the full-function view at the same lesson index.",{"mode":{"type":"string","enum":["focus","context"]}}),
     "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Wait for the renderer before speaking the returned speech. Never advance automatically.", {"action": TEXT}),
     "c_aside": ("Answer a follow-up, example or format question on the same scene. Provide speech and a short handwritten note for the reserved blank margin. No cursor advancement.", {"speech": TEXT, "note": TEXT}),
 }
@@ -189,6 +191,32 @@ def run(name,args,inbox,send):
             evidence=dict(sources=sources,example_data=data,definitions=defs)
         elif not state:
             raise ValueError("Open a C project first")
+        elif name=="c_neighbors":
+            names=json.loads(args["names"])
+            if not isinstance(names,list) or len(names) not in (0,1,3):
+                raise ValueError("Choose one anchor or three distinct definitions")
+            defs=state["defs"]; mainfile=defs[state["main"]]["file"]
+            ordered=sorted(defs,key=lambda k:(defs[k]["file"]!=mainfile,defs[k]["file"],defs[k]["start"]))
+            if len(ordered)<3:raise ValueError("This project contains fewer than three definitions")
+            if len(names)==3:
+                keys=[resolve(n,defs) for n in names]
+                if len(set(keys))!=3:raise ValueError("Choose three distinct definitions")
+            else:
+                anchor=resolve(names[0],defs) if names else state["scenes"][state["index"]]["function"]
+                start=max(0,min(ordered.index(anchor)-1,len(ordered)-3))
+                keys=ordered[start:start+3]
+            panes=[]
+            for key in keys:
+                d=defs[key]
+                rows=state["sources"][d["file"]].splitlines()[d["start"]-1:d["end"]]
+                panes.append({"title":f'{key}  ·  {d["start"]}–{d["end"]}',"code":"\n".join(rows)})
+            # Snapshot all three definitions at once; preparing further scenes never touches these views.
+            result=send("lesson_neighbors",{"panes":json.dumps(panes,ensure_ascii=False)})
+            if result["content"][0]["text"]!="three definitions visible":raise RuntimeError(result)
+            return {"content":[{"type":"text","text":json.dumps({"functions":keys,"index":state["index"],"visual":"three definitions visible"})}]}
+        elif name=="c_view":
+            if args["mode"] not in ("focus","context"):raise ValueError("Unknown view mode")
+            state["focus"]=args["mode"]=="focus"
         elif name=="c_bind":
             views=json.loads(args["views"])
             for key,view in views.items():
@@ -206,6 +234,7 @@ def run(name,args,inbox,send):
                 state["index"]+=1
             elif action=="first": state["index"]=0
             elif action!="repeat": raise ValueError("Unknown action")
+        if name not in {"c_view","c_aside"}:state["focus"]=False
         scene=state["scenes"][state["index"]]
         note=args["note"] if name=="c_aside" else ""
         speech=args["speech"] if name=="c_aside" else scene["speech"]
@@ -225,7 +254,7 @@ def run(name,args,inbox,send):
         else:
             render(state,scene,note,target)
             if old_generation: mode="fallback" if name=="c_step" and args["action"]=="next" else "invalidated"
-        geometry={"bounds":scene_bounds(state,scene,note)}
+        geometry={"bounds":scene_bounds(state,scene,note) if state.get("focus") else []}
         view=state["views"][scene["function"]]
         if "screenOrigin" in view:geometry["origin"]=view["screenOrigin"]
         ack=send("lesson_image",{"geometry":json.dumps(geometry)})

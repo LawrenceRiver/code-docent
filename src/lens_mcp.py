@@ -28,6 +28,7 @@ schemas = {
 schemas.update(docent.TOOLS)
 
 def call(name, args):
+    if name=="lesson_neighbors":return deliver(name,[args["panes"]])
     if name=="lesson_image":
         return deliver(name,[args["geometry"]])
     if name not in schemas or set(args) != set(schemas[name][1]):

@@ -47,6 +47,9 @@ if __name__=="__main__":
         first=code.index("def deliver(")
         last=code.index("for line in sys.stdin:",first)
         code=code[:first]+'''def deliver(name, values):
+    if name=="lesson_neighbors":
+        assert len(json.loads(values[0]))==3
+        return {"content":[{"type":"text","text":"three definitions visible"}]}
     assert name == "lesson_image" and (inbox/"lesson.png").is_file()
     (inbox/"last-test-geometry.json").write_text(values[0])
     return {"content":[{"type":"text","text":"讲解画面已提交"}]}
@@ -56,6 +59,11 @@ if __name__=="__main__":
     c=Client()
     assert {"c_open","c_plan","c_step","c_aside"} <= {tool["name"] for tool in c.rpc("tools/list",{})["tools"]}
     root=Path(__file__).resolve().parents[1]/"examples/counter"
+    if "--desktop" not in sys.argv:
+        scratch=Path(sandbox.name)/"sample"
+        shutil.copytree(root,scratch)
+        (scratch/"third.c").write_text("int third(void){return 3;}\n")
+        root=scratch
     opened=c.call("c_open",project=str(root))
     assert opened["function"]=="main.c:main" and "counter.h" in opened["evidence"]["sources"]
     # A synthetic editor-image fixture exercises the real optical path without capturing personal windows.
@@ -90,8 +98,14 @@ if __name__=="__main__":
     step=c.call("c_step",action="next")
     assert step["phase"]=="block" and step["preparation"]=="prefetch-hit"
     if "--desktop" not in sys.argv:
+        assert json.loads((base/"last-test-geometry.json").read_text())["bounds"]==[]
+        c.call("c_view",mode="focus")
         bounds=json.loads((base/"last-test-geometry.json").read_text())["bounds"]
         assert bounds[3]==40 and 0<bounds[2]<914
+        near=c.call("c_neighbors",names="[]")
+        assert near["functions"]==["main.c:main","counter.c:twice","third.c:third"] and near["index"]==1
+        c.call("c_view",mode="context")
+        assert json.loads((base/"last-test-geometry.json").read_text())["bounds"]==[]
     assert c.call("c_aside",speech="三乘二得六。",note="3 × 2 = 6")["index"]==1
     assert c.call("c_step",action="skip")["phase"]=="recap"
     assert c.call("c_step",action="我懂了")["function"]=="counter.c:twice"
