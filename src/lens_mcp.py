@@ -13,6 +13,8 @@ app = Path(__file__).resolve().parents[2]
 inbox = Path.home() / "Library/Application Support/TeachingLens"
 number = {"type": "number"}
 schemas = {
+    "lens_access": ("Request a native user decision to share only fresh lens interior frames with the model, or revoke previously granted read access. Does not grant macOS screen recording permission.",{"action":{"type":"string","enum":["request","revoke"]}}),
+    "request_live": ("Ask macOS for screen-recording access from the renderer and enable a lens-region-only video stream after approval.", {}),
     "lens_status": ("Read renderer permission, capture mode and existing frame-arrival counters. Never requests pixels or starts a capture.", {}),
     "space_mode": ("Switch the existing lens in place: 仅当前桌面 = current, 跟随所有桌面 = all.", {"mode":{"type":"string","enum":["current","all"]}}),
     "circle_functions": ("For Code Docent C lessons, first show the entire main function with empty annotations and wait. Subsequently annotate only the individual project-defined function currently being discussed, in sync with speech; skip standard-library calls. Keep only calls whose function has a definition inside the project. Provide project and calling source paths, plus JSON sites [{name,box}].", {k:{"type":"string"} for k in ("project","source","sites")}),

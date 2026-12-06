@@ -115,6 +115,17 @@ class DragStrip:NSView {
         lens?.setFrameOrigin(CGPoint(x:mouse.x-offset.x,y:mouse.y-offset.y))
     }
 }
+final class LensStreamOutput:NSObject,SCStreamOutput,SCStreamDelegate {
+    var frame:((SCStream,CVPixelBuffer)->Void)?
+    var stopped:((SCStream)->Void)?
+    func stream(_ stream:SCStream,didOutputSampleBuffer sample:CMSampleBuffer,of type:SCStreamOutputType){
+        guard type == .screen,let pixel=sample.imageBuffer,
+              let info=(CMSampleBufferGetSampleAttachmentsArray(sample,createIfNecessary:false) as? [[SCStreamFrameInfo:Any]])?.first,
+              info[.status] as? Int==SCFrameStatus.complete.rawValue else{return}
+        frame?(stream,pixel)
+    }
+    func stream(_ stream:SCStream,didStopWithError error:Error){stopped?(stream)}
+}
 class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
 @MainActor class Lens:NSObject,NSApplicationDelegate {
     lazy var panel=KeyPanel(contentRect:NSRect(x:100,y:120,width:520,height:310),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
@@ -226,6 +237,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     var lastNativeRect=CGRect.zero
     var nativeFrameAt=Date.distantPast
     var nativeFrameSequence=0
+    var displayedNativeSequence = -1
     var liveTeaching=false
     func sendFrame(_ text:String,to path:String){
         guard path.hasPrefix("/tmp/docent-frame-"),path.hasSuffix("/read.sock") else{return}
@@ -253,10 +265,33 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             }
         }
     }
+    var consentPromptOpen=false
+    var lensSharing:String {UserDefaults.standard.string(forKey:"CodeDocentLensSharing") ?? "unset"}
+    func askForLensSharing(){
+        guard lensSharing=="unset",!consentPromptOpen else{return}
+        consentPromptOpen=true
+        DispatchQueue.main.async { [self] in
+            let alert=NSAlert()
+            alert.messageText="允许 Code Docent 读取镜片内容？"
+            alert.informativeText="讲解时，模型可按需读取镜片内已显示的最新实时画面和标注。只共享镜片清晰区，不共享整个桌面，不保存录像。你可以随时撤销。"
+            alert.addButton(withTitle:"允许读取镜片");alert.addButton(withTitle:"不允许")
+            let choice=alert.runModal()
+            UserDefaults.standard.set(choice == .alertFirstButtonReturn ? "allowed":"denied",forKey:"CodeDocentLensSharing")
+            consentPromptOpen=false
+        }
+    }
+    func noFrame(_ reason:String)->String{
+        let result:[String:Any]=["source":"none","matched":false,"reason":reason,"permission":CGPreflightScreenCaptureAccess(),"sharing":lensSharing,"capture_sequence":nativeFrameSequence]
+        return String(decoding:(try? JSONSerialization.data(withJSONObject:result)) ?? Data(),as:UTF8.self)
+    }
     func readLens(_ token:String,verifyOnly:Bool) async ->String{
+        guard CGPreflightScreenCaptureAccess() else{return noFrame("Screen Recording permission not granted")}
+        if lensSharing=="unset"{askForLensSharing();return noFrame("User consent required")}
+        guard lensSharing=="allowed" else{return noFrame("Lens sharing denied or revoked")}
+        guard screenStream != nil else{return noFrame("No active lens stream")}
         guard onDesktopTwo(),panel.isVisible,panel.isOnActiveSpace,panel.occlusionState.contains(.visible),
-              panel.screen != nil,let view=panel.contentView else{return "Lens not visible on Desktop Two"}
-        guard let screen=panel.screen else{return "Missing lens display"}
+              panel.screen != nil,comparison==nil else{return noFrame("Lens is not showing the live scene on Desktop Two")}
+        guard let screen=panel.screen else{return noFrame("Missing lens display")}
         let frame=panel.frame
         var matched=false,sourceKind="static",reason="No fresh capture",captureTime:Double=0
         if !CGPreflightScreenCaptureAccess(){reason="Screen Recording permission not granted to the renderer"}
@@ -278,7 +313,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
                         presentedImage=img.image
                         matched=visiblePresentation();sourceKind="live";reason=matched ? "" : "Lens obscured"
                     }else{reason="Live lens pixels differ from the bound editor capture"}
-                }else if frozen==nil && comparison==nil && token.isEmpty {
+                }else if token.isEmpty && displayedNativeSequence==nativeFrameSequence {
                     if let cg=optics.render(live,outer:live.extent,band:band*screen.backingScaleFactor,zoom:zoom){
                         img.image=NSImage(cgImage:cg,size:frame.size);panel.displayIfNeeded();sourceKind="live";reason=""
                     }
@@ -289,11 +324,24 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             liveReadTicket="";presentationTicket=""
             return ok ? "visible "+token : "No fresh matching live frame"
         }
-        guard let rep=view.bitmapImageRepForCachingDisplay(in:view.bounds) else{return "Missing render surface"}
-        view.cacheDisplay(in:view.bounds,to:rep)
-        let inset=band*screen.backingScaleFactor
-        guard let cg=rep.cgImage,let inner=cg.cropping(to:CGRect(x:inset,y:inset,width:CGFloat(cg.width)-2*inset,height:CGFloat(cg.height)-2*inset)),
-              let png=NSBitmapImageRep(cgImage:inner).representation(using:.png,properties:[:]) else{return "Empty render surface"}
+        guard sourceKind=="live",let picture=img.image else{return noFrame(reason)}
+        // Recompose the renderer's existing in-memory surface and ink, without sampling any window.
+        let size=frame.size
+        let output=NSImage(size:size,flipped:false){ rect in
+            picture.draw(in:rect)
+            if !self.ink.boxes.isEmpty {
+                NSGraphicsContext.saveGraphicsState()
+                let t=NSAffineTransform();t.translateX(by:0,yBy:size.height);t.scaleX(by:1,yBy:-1);t.concat()
+                self.ink.draw(rect)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            return true
+        }
+        var rect=CGRect(origin:.zero,size:size)
+        guard let cg=output.cgImage(forProposedRect:&rect,context:nil,hints:nil) else{return noFrame("No composited lens image")}
+        let inset=band*CGFloat(cg.width)/size.width
+        guard let inner=cg.cropping(to:CGRect(x:inset,y:inset,width:CGFloat(cg.width)-2*inset,height:CGFloat(cg.height)-2*inset)),
+              let png=NSBitmapImageRep(cgImage:inner).representation(using:.png,properties:[:]) else{return noFrame("Empty lens interior")}
         frameSequence+=1
         if matched{liveReadTicket=token;liveReadAt=Date()}
         let meta:[String:Any]=["ticket":token,"sequence":frameSequence,"capture_sequence":nativeFrameSequence,"source":sourceKind,"matched":matched,"reason":reason,"permission":CGPreflightScreenCaptureAccess(),"captured_at":captureTime,"read_at":Date().timeIntervalSince1970,"target":sceneTarget,"image":png.base64EncodedString(),"surface":"clear lens interior including visible annotations"]
@@ -482,6 +530,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             strip.collectionBehavior=panel.collectionBehavior
             strip.orderFrontRegardless()
         }
+        requestedLive=FileManager.default.fileExists(atPath:inbox.appendingPathComponent("live-request").path)
         restoreScene()
         panel.orderFrontRegardless()
         DistributedNotificationCenter.default().addObserver(self,selector:#selector(command(_:)),name:control,object:nil)
@@ -510,7 +559,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
                 return
             }
             if args.first=="lens_status" {
-                let meta:[String:Any]=["permission":CGPreflightScreenCaptureAccess(),"active_desktop_two":onDesktopTwo(),"periodic_capture_active":frozen==nil || liveTeaching,"capture_sequence":nativeFrameSequence,"last_frame_unix":nativeFrameSequence>0 ? nativeFrameAt.timeIntervalSince1970 : 0,"display_source":frozen==nil ? "live-mode" : "bound","scstream_active":false,"model_subscription":false]
+                let meta:[String:Any]=["permission":CGPreflightScreenCaptureAccess(),"active_desktop_two":onDesktopTwo(),"periodic_capture_active":screenStream != nil,"capture_sequence":nativeFrameSequence,"last_frame_unix":nativeFrameSequence>0 ? nativeFrameAt.timeIntervalSince1970 : 0,"display_source":screenStream != nil && displayedNativeSequence==nativeFrameSequence ? "live" : (frozen==nil ? "empty":"bound"),"sharing":lensSharing,"scstream_active":screenStream != nil,"requested_live":requestedLive,"bundle":Bundle.main.bundleIdentifier ?? "","model_subscription":false]
                 if let bytes=try? JSONSerialization.data(withJSONObject:meta){try? bytes.write(to:file.deletingPathExtension().appendingPathExtension("reply"),options:.atomic)}
                 try? fm.removeItem(at:file);continue
             }
@@ -577,6 +626,14 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             status="已显示"
         case "note":status="镜片文字显示已关闭"
         case "zoom":if a.count==2,let v=Double(a[1]),(1...8).contains(v){zoom=v;try? JSONEncoder().encode(v).write(to:inbox.appendingPathComponent("context-zoom.json"),options:.atomic);changed()}
+        case "lens_access":
+            if a.count==2,a[1]=="revoke" {
+                UserDefaults.standard.set("revoked",forKey:"CodeDocentLensSharing");liveReadTicket="";status="revoked"
+            } else if a.count==2,a[1]=="request" {
+                if lensSharing != "allowed" && !consentPromptOpen {UserDefaults.standard.removeObject(forKey:"CodeDocentLensSharing");askForLensSharing()}
+                status=lensSharing=="allowed" ? "allowed":"awaiting user decision"
+            }
+        case "request_live":requestLive()
         case "select":pick()
         case "frame","region":
             let v=a.dropFirst().compactMap(Double.init);guard v.count==4,v.allSatisfy({$0.isFinite}),let primary=NSScreen.screens.first else{return}
@@ -601,7 +658,63 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     }
     func lock(_ r:CGRect,_ s:NSScreen){guard let id=s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else{return};display=id.uint32Value;region=r;filter=nil;revision += 1;transition(to:r.offsetBy(dx:s.frame.minX,dy:s.frame.minY).insetBy(dx:-band,dy:-band));status="已锁定区域"}
 
+    var screenStream:SCStream?
+    let streamOutput=LensStreamOutput()
+    var startingStream=false
+    var requestedLive=false
+    var streamRect=CGRect.zero
+    var nextStart=Date.distantPast
+    func requestLive(){
+        requestedLive=true
+        try? Data().write(to:inbox.appendingPathComponent("live-request"),options:.atomic)
+        if !CGPreflightScreenCaptureAccess() {
+            DispatchQueue.global().async {
+                let granted=CGRequestScreenCaptureAccess()
+                if !granted {DispatchQueue.main.async {
+                    if let url=URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"){NSWorkspace.shared.open(url)}
+                }}
+            }
+        }
+        status="已请求镜片实时录制"
+    }
+    func maintainStream() async{
+        guard !startingStream else{return}
+        startingStream=true;defer{startingStream=false}
+        let rect=panel.frame
+        if let stream=screenStream {
+            if streamRect.equalTo(rect),panel.isVisible,panel.isOnActiveSpace,CGPreflightScreenCaptureAccess() {return}
+            screenStream=nil;try? await stream.stopCapture()
+        }
+        guard panel.isVisible,panel.isOnActiveSpace,CGPreflightScreenCaptureAccess(),Date()>=nextStart,
+              let screen=panel.screen,screen.frame.contains(rect),let display=(screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else{return}
+        nextStart=Date().addingTimeInterval(1)
+        do{
+            let content=try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:true)
+            guard let own=content.applications.first(where:{$0.processID==ProcessInfo.processInfo.processIdentifier}),let monitor=content.displays.first(where:{$0.displayID==display}) else{return}
+            let config=SCStreamConfiguration()
+            config.sourceRect=CGRect(x:rect.minX-screen.frame.minX,y:screen.frame.maxY-rect.maxY,width:rect.width,height:rect.height)
+            config.width=Int(rect.width*screen.backingScaleFactor);config.height=Int(rect.height*screen.backingScaleFactor)
+            config.minimumFrameInterval=CMTime(value:1,timescale:12);config.showsCursor=false;config.capturesAudio=false
+            let filter=SCContentFilter(display:monitor,excludingApplications:[own],exceptingWindows:[])
+            let stream=SCStream(filter:filter,configuration:config,delegate:streamOutput)
+            streamOutput.frame={ [weak self] stream,pixel in MainActor.assumeIsolated{
+                guard let self,self.screenStream===stream,self.panel.frame.equalTo(rect),self.panel.isOnActiveSpace else{return}
+                let live=CIImage(cvPixelBuffer:pixel)
+                self.lastNativeFrame=live;self.lastNativeRect=rect;self.nativeFrameAt=Date();self.nativeFrameSequence+=1
+                if self.comparison==nil && !self.lessonBusy && self.presentationTicket.isEmpty{
+                    self.showScene(live,frame:rect)
+                    self.displayedNativeSequence=self.nativeFrameSequence
+                    self.liveTeaching=true
+                }
+            }}
+            streamOutput.stopped={ [weak self] stream in DispatchQueue.main.async {if self?.screenStream===stream {self?.screenStream=nil}}}
+            try stream.addStreamOutput(streamOutput,type:.screen,sampleHandlerQueue:.main)
+            screenStream=stream;streamRect=rect
+            try await stream.startCapture()
+        }catch{screenStream=nil;status="实时流启动失败"}
+    }
     func refresh() async {
+        if requestedLive {await maintainStream();return}
         if lessonBusy || comparison != nil{return}
         if let source=frozen,!liveTeaching {
             if panel.frame != frozenFrame {frozen=nil;img.image=nil;ink.boxes=[]}
@@ -615,31 +728,8 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
                 return
             }
         }
-        guard CGPreflightScreenCaptureAccess() else{img.image=nil;return};guard panel.isVisible,!busy,picks.isEmpty else{return};busy=true;defer{busy=false};guard let screen=panel.screen,let id=screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else{return};if display != id.uint32Value {display=id.uint32Value;filter=nil};let displayID=display
-        do{
-            if filter==nil {
-                let c=try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:true)
-                guard displayID==display,let d=c.displays.first(where:{$0.displayID==display}),let own=c.applications.first(where:{$0.processID==ProcessInfo.processInfo.processIdentifier}) else{return}
-                filter=SCContentFilter(display:d,excludingApplications:[own],exceptingWindows:[])
-            }
-            guard let filter else{return}
-            let config=SCStreamConfiguration()
-            let density=screen.backingScaleFactor
-            let rect=panel.frame,version=revision
-            guard screen.frame.contains(rect) else{img.image=nil;return}
-            config.sourceRect=CGRect(x:rect.minX-screen.frame.minX,y:screen.frame.maxY-rect.maxY,width:rect.width,height:rect.height)
-            config.width=Int(rect.width*density);config.height=Int(rect.height*density);config.showsCursor=false
-            let cg=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
-            guard revision==version,!lessonBusy,panel.screen==screen,panel.isVisible,panel.frame.equalTo(rect) else{return}
-            lastNativeFrame=CIImage(cgImage:cg);lastNativeRect=rect;nativeFrameAt=Date();nativeFrameSequence+=1
-            if liveTeaching{return}
-            let outer=CGRect(origin:.zero,size:CGSize(width:cg.width,height:cg.height))
-            currentZoom += (zoom-currentZoom)*0.26
-            if abs(zoom-currentZoom)<0.001 {currentZoom=zoom}
-            if let pixels=optics.render(CIImage(cgImage:cg),outer:outer,band:band*density,zoom:currentZoom){
-                img.image=NSImage(cgImage:pixels,size:panel.frame.size)
-            }
-        }catch{img.image=nil;status="捕获失败，请重新框选或检查权限";filter=nil}
+        img.image=nil
+
     }
 }
 MainActor.assumeIsolated {

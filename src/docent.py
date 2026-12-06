@@ -208,7 +208,10 @@ def run(name,args,inbox,send):
             if token:verify_editor(state["project"],pending["file"],state["sources"][pending["file"]])
             response=send("lesson_read",{"ticket":token})
             frame=json.loads(response["content"][0]["text"])
-            pixels=frame.pop("image")
+            pixels=frame.pop("image",None)
+            if not pixels or frame.get("source")!="live":
+                if token:permit.unlink(missing_ok=True)
+                return {"content":[{"type":"text","text":json.dumps(frame,ensure_ascii=False)}]}
             if token and frame.get("matched") and frame.get("ticket")==token and frame["source"]=="live":
                 pending["read_at"]=time.time()
                 temp=permit.with_suffix(".tmp");temp.write_text(json.dumps(pending));os.replace(temp,permit)

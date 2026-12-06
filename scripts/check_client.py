@@ -56,7 +56,11 @@ if __name__=="__main__":
         code=code[:first]+'''def deliver(name, values):
     if name=="lesson_read":
         t=values[0]
-        return {"content":[{"type":"text","text":json.dumps(dict(image="AA==",source="live",matched=True,ticket=t))}]}
+        if (inbox/"denied").exists() or (inbox/"no-frame").exists():
+            return {"content":[{"type":"text","text":json.dumps(dict(source="none",matched=False,reason="blocked"))}]}
+        import base64
+        png=base64.b64encode((inbox/"lesson.png").read_bytes()).decode()
+        return {"content":[{"type":"text","text":json.dumps(dict(image=png,source="live",matched=True,ticket=t))}]}
     if name=="lesson_verify":
         return {"content":[{"type":"text","text":"visible "+values[0]}]}
     if name=="lesson_neighbors":
@@ -112,8 +116,16 @@ if __name__=="__main__":
         token=prepared["ticket"]
         pixels=c.rpc("tools/call",{"name":"lens_read","arguments":{"ticket":token}})
         assert pixels["content"][1]["type"]=="image"
+        import base64
+        assert base64.b64decode(pixels["content"][1]["data"]).startswith(bytes.fromhex("89504e470d0a1a0a"))
         assert c.call("c_release",ticket=token)["speech"]==scenes[0]["speech"]
         blocked(lambda:c.call("c_release",ticket=token))
+        for cause in ("denied","no-frame"):
+            token=c.call("c_step",action="first")["ticket"]
+            flag=base/cause;flag.touch()
+            blocked_frame=c.rpc("tools/call",{"name":"lens_read","arguments":{"ticket":token}})
+            assert all(item["type"]!="image" for item in blocked_frame["content"])
+            blocked(lambda:c.call("c_release",ticket=token));flag.unlink()
         for bad in ("queued","presented old-token","Not visible","no renderer acknowledgement"):
             fault=base/"fault";fault.write_text(bad)
             blocked(lambda:c.call("c_step",action="first"))
