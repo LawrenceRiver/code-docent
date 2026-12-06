@@ -1,0 +1,242 @@
+"""Read-only C project discovery and durable, source-linked teaching sessions."""
+import base64
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import uuid
+import tempfile
+import time
+from xml.sax.saxutils import escape
+
+TEXT = {"type": "string"}
+TOOLS = {
+    "c_open": ("Start C mode. Read C sources, headers and example data, resolve main and project definitions. Show all of main, then wait. Use returned evidence to author a short Chinese opening (purpose, inputs, result and one verified example), semantic blocks, a project-function recap and individual definitions via c_plan.", {"project": TEXT}),
+    "c_bind": ("Bind real editor captures to indexed functions. views is JSON keyed by file:function. Each entry has image (local PNG crop before magnification), anchor (absolute line number), center (that row center y), x (column zero), advance and pitch; coordinates in logical points of the 914-square source crop. Show main after binding.", {"views": TEXT}),
+    "c_plan": ("Install project-specific narration, leaving the overview visible. JSON array of scenes {phase, function, start, end, speech, symbol?}. Phases in order: overview, block(s), recap, definition(s). Lines are absolute and inclusive. Use file:function for ambiguous names. Describe business outcomes and distinguish typedefs, enum values, project functions and library calls.", {"scenes": TEXT}),
+    "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Wait for the renderer before speaking the returned speech. Never advance automatically.", {"action": TEXT}),
+    "c_aside": ("Answer a follow-up, example or format question on the same scene. Provide speech and a short handwritten note for the reserved blank margin. No cursor advancement.", {"speech": TEXT, "note": TEXT}),
+}
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+def index_project(root):
+    sources, data, definitions = {}, {}, {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if any(p.startswith(".") or p in {"build","node_modules"} for p in rel.parts) or path.is_symlink() or not path.is_file():
+            continue
+        if path.suffix.lower() not in {".c",".h",".txt",".csv"} or path.stat().st_size > 512_000:
+            continue
+        if any(term in path.stem.lower() for term in ("password","credential","secret","token")):
+            continue
+        text = path.read_text(encoding="utf-8-sig",errors="replace")
+        (sources if path.suffix in {".c",".h"} else data)[str(rel)] = text
+    for file,text in sources.items():
+        if not file.endswith(".c"):
+            continue
+        unit = root / file
+        cmd = ["/usr/bin/clang","-I",str(root),"-fsyntax-only","-Xclang","-ast-dump=json",str(unit)]
+        ast = subprocess.run(cmd,cwd=root,capture_output=True)
+        if ast.returncode:
+            raise ValueError(ast.stderr.decode(errors="replace")[:2000])
+        origin = unit
+        for decl in json.loads(ast.stdout).get("inner",[]):
+            loc = decl.get("loc",{})
+            if loc.get("file"):
+                origin = (root / loc["file"]).resolve()
+            if decl.get("kind") != "FunctionDecl" or not origin.is_relative_to(root):
+                continue
+            body = next((n for n in decl.get("inner",[]) if n.get("kind")=="CompoundStmt"),None)
+            name = str(origin.relative_to(root))
+            if body is None or name not in sources:
+                continue
+            raw = sources[name].encode()
+            bounds = decl["range"]
+            def line(edge):
+                return raw[:bounds[edge]["offset"]].count(b"\n")+1
+            definitions[name+":"+decl["name"]] = dict(file=name,start=line("begin"),end=line("end"))
+    mains = [k for k in definitions if k.endswith(":main")]
+    if len(mains)!=1:
+        raise ValueError("Select a C project containing exactly one main definition")
+    return sources,data,definitions,mains[0]
+
+def resolve(name, defs):
+    candidates=[k for k in defs if k==name or k.split(":")[-1]==name]
+    if len(candidates)!=1:
+        raise ValueError("Unknown or ambiguous function: "+name)
+    return candidates[0]
+
+def validate(scenes, state):
+    phases=[s["phase"] for s in scenes]
+    if phases.count("overview")!=1 or phases.count("recap")!=1 or phases[0]!="overview" or "block" not in phases:
+        raise ValueError("Provide an overview, semantic blocks and one recap")
+    order=["overview","block","recap","definition"]
+    if phases!=sorted(phases,key=order.index):
+        raise ValueError("Order scenes by overview, blocks, recap, definitions")
+    for s in scenes:
+        key=resolve(s["function"],state["defs"])
+        d=state["defs"][key]
+        if s["phase"]!="definition" and key!=state["main"]:
+            raise ValueError("Opening and recap must use main")
+        if not d["start"]<=s["start"]<=s["end"]<=d["end"] or not s["speech"].strip():
+            raise ValueError("Invalid source range or missing narration")
+        if s["phase"]=="overview" and (s["start"],s["end"])!=(d["start"],d["end"]):
+            raise ValueError("Overview must show the entire main definition")
+        s["function"]=key
+        if s.get("symbol"):
+            lines=state["sources"][d["file"]].splitlines()
+            if not any(s["symbol"] in x for x in lines[s["start"]-1:s["end"]]):
+                raise ValueError("Symbol does not occur in block")
+
+def render(state,scene,note,target):
+    d=state["defs"][scene["function"]]
+    lines=state["sources"][d["file"]].splitlines()
+    view=state["views"][scene["function"]]
+    path=Path(view["image"])
+    png=path.read_bytes()
+    if png[:8]!=bytes.fromhex("89504e470d0a1a0a"):raise ValueError("Expected PNG editor capture")
+    width=int.from_bytes(png[16:20],"big")
+    height=int.from_bytes(png[20:24],"big")
+    if width!=height:raise ValueError("Capture must match the square lens frame")
+    if scene["phase"]=="overview" and not note:
+        target.write_bytes(png)
+        return
+    image=base64.b64encode(png).decode("ascii")
+    svg=[f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{width}" height="{height}" viewBox="0 0 914 914"><image width="914" height="914" xlink:href="data:image/png;base64,{image}"/>']
+    pitch=view["pitch"];advance=view["advance"];x0=view["x"]
+    def row_y(line):return view["center"]+(line-view["anchor"])*pitch
+    first,last=scene["start"],scene["end"]
+    if scene["phase"] in {"block","definition"}:
+        top=row_y(first)-pitch/2
+        bottom=row_y(last)+pitch/2
+        if top<66 or bottom>848:raise ValueError("Semantic block outside the clear capture area; bind a better view or shorten the semantic range")
+        right=min(842,x0+max(len(lines[i-1].expandtabs(4)) for i in range(first,last+1))*advance+7)
+        svg.append(f'<rect x="{x0-7}" y="{top}" width="{right-x0+7}" height="{bottom-top}" rx="5" fill="#ffd87a" fill-opacity=".055" stroke="#eec57b" stroke-width="1.2"/>')
+    marks=scene.get("marks",[]) or ([{"kind":"box","symbol":scene["symbol"]}] if scene.get("symbol") else [])
+    for mark in marks:
+        sym=mark["symbol"]
+        match=next((i for i in range(first,last+1) if mark.get("line",i)==i and sym in lines[i-1]),None)
+        if match is None:raise ValueError("Symbol outside bound scene")
+        x=x0+lines[match-1].expandtabs(4).index(sym)*advance-2
+        y=row_y(match);w=len(sym)*advance+4
+        if mark["kind"]=="arrow":
+            svg.append(f'<path d="M{x-22},{y-7} Q{x-12},{y-8} {x-2},{y} l-5,-6 m5,6 l-7,1" fill="none" stroke="#8de1cf" stroke-width="1.4"/>')
+        elif mark["kind"]=="circle":
+            svg.append(f'<path d="M{x+7},{y+7} Q{x-7},{y+8} {x},{y-5} Q{x+1},{y-10} {x+w*.6},{y-8} Q{x+w+7},{y-10} {x+w+1},{y+3} Q{x+w},{y+10} {x+5},{y+7}" fill="none" stroke="#ffd28a" stroke-linecap="round"/>')
+        else:
+            svg.append(f'<rect x="{x}" y="{y-pitch*.43}" width="{w}" height="{pitch*.86}" rx="4" fill="none" stroke="#83dacf"/>')
+    note=note or scene.get("note","")
+    if note:
+        if len(note)>32 or "\n" in note:raise ValueError("Margin note must fit on one line")
+        need=len(note)*13+16
+        spot=None
+        for line in sorted(range(1,len(lines)+1),key=lambda i:abs(i-first)):
+            cy=row_y(line)
+            left=max(460,x0+len(lines[line-1].expandtabs(4))*advance+22)
+            if 80<cy<835 and left+need<838:
+                spot=(left,cy+4);break
+        if not spot:raise ValueError("No blank margin fits the note; shorten it")
+        svg.append(f'<text x="{spot[0]}" y="{spot[1]}" font-family="Kaiti SC,STKaiti,cursive" font-size="13" fill="#8de1cf">{escape(note)}</text>')
+    svg.append("</svg>")
+    renderer=shutil.which("rsvg-convert") or "/opt/homebrew/bin/rsvg-convert"
+    subprocess.run([renderer,"-o",str(target)],input="".join(svg).encode(),check=True)
+
+def run(name,args,inbox,send):
+    inbox.mkdir(parents=True,exist_ok=True)
+    path=inbox/"code-docent-session.json"
+    with (inbox/"code-docent.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        state=json.loads(path.read_text()) if path.exists() else {}
+        evidence=None
+        old_generation=state.get("generation","")
+        mode="synchronous"
+        if name=="c_open":
+            root=Path(args["project"]).expanduser().resolve(strict=True)
+            sources,data,defs,main=index_project(root)
+            d=defs[main]
+            library=inbox/"lessons";library.mkdir(exist_ok=True)
+            saved=library/(digest(str(root))+".json")
+            if saved.exists():state=json.loads(saved.read_text())
+            same=state.get("project")==str(root) and state.get("sources")==sources and state.get("data")==data and all(Path(v["image"]).is_file() for v in state.get("views",{}).values())
+            scenes=state["scenes"] if same else [dict(phase="overview",function=main,start=d["start"],end=d["end"],speech="")]
+            state=dict(project=str(root),sources=sources,data=data,defs=defs,main=main,scenes=scenes,index=0,views=state.get("views",{}) if same else {})
+            evidence=dict(sources=sources,example_data=data,definitions=defs)
+        elif not state:
+            raise ValueError("Open a C project first")
+        elif name=="c_bind":
+            views=json.loads(args["views"])
+            for key,view in views.items():
+                resolve(key,state["defs"])
+                if not Path(view["image"]).is_file():raise ValueError("Missing local capture")
+            state["views"]=views
+        elif name=="c_plan":
+            scenes=json.loads(args["scenes"]);validate(scenes,state)
+            state.update(scenes=scenes,index=0)
+        elif name=="c_step":
+            action=args["action"]
+            if action in {"next","skip","我懂了"}:
+                if state["index"]+1==len(state["scenes"]):
+                    raise ValueError("End of prepared walkthrough")
+                state["index"]+=1
+            elif action=="first": state["index"]=0
+            elif action!="repeat": raise ValueError("Unknown action")
+        scene=state["scenes"][state["index"]]
+        note=args["note"] if name=="c_aside" else ""
+        speech=args["speech"] if name=="c_aside" else scene["speech"]
+        target=inbox/"lesson.png"
+        if scene["function"] not in state.get("views",{}):
+            if name!="c_open":raise ValueError("Bind a real editor capture for this function first")
+            state["generation"]=uuid.uuid4().hex
+            temp=path.with_suffix(".tmp");temp.write_text(json.dumps(state));os.replace(temp,path)
+            response=dict(visual="awaiting_editor_capture",evidence=evidence,function=state["main"])
+            return {"content":[{"type":"text","text":json.dumps(response,ensure_ascii=False)}]}
+        cache=inbox/"lookahead"
+        cache.mkdir(exist_ok=True)
+        prepared=cache/(old_generation+".png")
+        if name=="c_step" and args["action"] in {"next","我懂了"} and prepared.exists():
+            os.replace(prepared,target)
+            mode="prefetch-hit"
+        else:
+            render(state,scene,note,target)
+            if old_generation: mode="fallback" if name=="c_step" and args["action"]=="next" else "invalidated"
+        ack=send("lesson_image",{})
+        if ack.get("isError") or ack["content"][0]["text"]!="讲解画面已提交":
+            raise RuntimeError("Renderer did not acknowledge the lesson")
+        state["generation"]=uuid.uuid4().hex
+        temp=path.with_suffix(".tmp")
+        temp.write_text(json.dumps(state,ensure_ascii=False));os.replace(temp,path)
+        library=inbox/"lessons";library.mkdir(exist_ok=True)
+        saved=library/(digest(state["project"])+".json")
+        draft=saved.with_suffix(".tmp");draft.write_text(json.dumps(state,ensure_ascii=False));os.replace(draft,saved)
+        for file in cache.glob("*.png"):
+            file.unlink(missing_ok=True)
+        if state["index"]+1<len(state["scenes"]):
+            subprocess.Popen([sys.executable,"-B",__file__,"prepare",str(path),state["generation"]],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        reply=dict(preparation=mode,generation=state["generation"],index=state["index"],phase=scene["phase"],function=scene["function"],lines=[scene["start"],scene["end"]],speech=speech,note=note,visual="committed")
+        if evidence: reply["evidence"]=evidence
+        return {"content":[{"type":"text","text":json.dumps(reply,ensure_ascii=False)}]}
+
+def prepare(path,generation):
+    state=json.loads(path.read_text())
+    if state["generation"]!=generation:return
+    cache=path.parent/"lookahead"
+    fd,filename=tempfile.mkstemp(dir=cache,suffix=".pending")
+    os.close(fd)
+    temp=Path(filename)
+    try:
+        render(state,state["scenes"][state["index"]+1],"",temp)
+        with (path.parent/"code-docent.lock").open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            if json.loads(path.read_text())["generation"]==generation:
+                os.replace(temp,cache/(generation+".png"))
+    finally:
+        temp.unlink(missing_ok=True)
+
+if __name__=="__main__" and sys.argv[1]=="prepare":
+    prepare(Path(sys.argv[2]),sys.argv[3])
