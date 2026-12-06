@@ -9,7 +9,7 @@ import time
 import uuid
 import docent
 
-app = Path(__file__).resolve().parents[2]
+app = Path.home() / "Library/Application Support/TeachingLens/讲解放大镜.app"
 inbox = Path.home() / "Library/Application Support/TeachingLens"
 number = {"type": "number"}
 schemas = {

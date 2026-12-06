@@ -24,7 +24,7 @@ TOOLS = {
     "lens_read": ("Read only the currently displayed lens interior as an MCP image. Pass the fresh scene ticket for live verification before speaking, or an empty ticket to inspect the visible lens without speech. Inspect image and metadata before c_release.", {"ticket":TEXT}),
     "c_release": ("Only immediately before speech: consume the one-use ticket after verifying the foreground editor document and actual rendered scene again. Speak only the returned speech. A failure or expired ticket requires presenting the scene again.",{"ticket":TEXT}),
     "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Do not speak. Inspect lens_read, then call c_release immediately before speech. Never advance automatically.", {"action": TEXT}),
-    "c_aside": ("Answer a follow-up, example or format question on the same scene. Provide speech and a short handwritten note for the reserved blank margin. No cursor advancement.", {"speech": TEXT, "note": TEXT}),
+    "c_aside": ("Answer a follow-up, example or format question on the same scene. Provide speech and a short system-font note for the reserved blank margin. No cursor advancement.", {"speech": TEXT, "note": TEXT}),
 }
 
 def digest(text):
@@ -167,7 +167,7 @@ def render(state,scene,note,target):
             if 72<cy<842 and left+need<=margin_right:
                 spot=(left,cy+4);break
         if not spot:raise ValueError("No blank margin fits the note; shorten it")
-        svg.append(f'<text x="{spot[0]}" y="{spot[1]}" font-family="Kaiti SC,STKaiti,cursive" font-size="13" fill="#8de1cf">{escape(note)}</text>')
+        svg.append(f'<text x="{spot[0]}" y="{spot[1]}" font-family="PingFang SC,-apple-system,BlinkMacSystemFont,sans-serif" font-weight="400" font-size="13" fill="#8de1cf">{escape(note)}</text>')
     svg.append("</svg>")
     renderer=shutil.which("rsvg-convert") or "/opt/homebrew/bin/rsvg-convert"
     subprocess.run([renderer,"-o",str(target)],input="".join(svg).encode(),check=True)
