@@ -91,6 +91,8 @@ def run(args, inbox, send):
         return focus
     with (inbox/"code-docent.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
+        if (inbox/"speech-queue/queue.json").exists():
+            raise ValueError("Stop the active speech queue before changing the scene")
         path = inbox/"lesson.png"
         focus = prepare(key,path)
         ticket = uuid.uuid4().hex

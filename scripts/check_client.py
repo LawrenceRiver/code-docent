@@ -178,7 +178,9 @@ if __name__=="__main__":
         turn=c.call("c_playback",event="start",token="")
         def neutral():
             return (base/"lesson.png").read_bytes()==Path(views["main.c:main"]["image"]).read_bytes()
-        assert neutral() and turn["ready"]==4
+        assert neutral() and turn["ready"]==4 and "speech" not in turn
+        blocked(lambda:c.call("c_step",action="next"))
+        assert neutral()
         for index in range(len(scenes)):
             assert turn["index"]==index and turn["ready"]==min(4,len(scenes)-index)
             old=turn["token"]

@@ -135,7 +135,7 @@ def render(state,scene,note,target):
     pitch=view["pitch"];advance=view["advance"];x0=view["x"]
     def row_y(line):return view["center"]+(line-view["anchor"])*pitch
     first,last=scene["start"],scene["end"]
-    if scene["phase"] in {"block","definition"}:
+    if scene["phase"] in {"block","definition"} and scene.get("outline",True):
         top=row_y(first)-pitch/2
         bottom=row_y(last)+pitch/2
         if top<66 or bottom>848:raise ValueError("Semantic block outside the clear capture area; bind a better view or shorten the semantic range")
@@ -207,6 +207,8 @@ def run(name,args,inbox,send):
         queue_dir=inbox/"speech-queue"
         manifest=queue_dir/"queue.json"
         queued=None
+        if manifest.exists() and name not in {"c_playback","c_queue_prepare","lens_read","c_release"}:
+            raise ValueError("Stop the active speech queue before changing the scene")
         if name in {"c_playback","c_queue_prepare"}:
             custom=json.loads(args["scenes"]) if name=="c_queue_prepare" else None
             event="start" if custom is not None else args["event"]
