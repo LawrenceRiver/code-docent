@@ -178,7 +178,7 @@ def render(state,scene,note,target):
     renderer=shutil.which("rsvg-convert") or "/opt/homebrew/bin/rsvg-convert"
     subprocess.run([renderer,"-o",str(target)],input="".join(svg).encode(),check=True)
 
-def verify_editor(project,file,expected_source):
+def verify_editor(project,file,expected_source,background=False):
     root=Path(project).resolve(strict=True)
     target=(root/file).resolve(strict=True)
     if not target.is_relative_to(root) or target.read_text(encoding="utf-8-sig",errors="replace")!=expected_source:
@@ -189,6 +189,8 @@ tell application "System Events"
     if bundle identifier of editor is not "com.microsoft.VSCode" then return ""
     return value of attribute "AXDocument" of front window of editor
 end tell"""
+    if background:
+        script=script.replace("first application process whose frontmost is true", 'first application process whose bundle identifier is "com.microsoft.VSCode"')
     raw=subprocess.run(["/usr/bin/osascript","-e",script],capture_output=True,text=True,check=True,timeout=2).stdout.strip()
     url=urlsplit(raw)
     if url.scheme!="file" or url.netloc not in ("","localhost") or Path(unquote(url.path)).resolve()!=target:
@@ -199,7 +201,7 @@ def check_receipt(reply,ticket,phase,deadline):
     if time.time()>deadline or reply.get("isError") or reply.get("content",[{}])[0].get("text")!=expected:
         raise ValueError("Visual verification failed or expired; present the scene again")
 
-def run(name,args,inbox,send):
+def run(name,args,inbox,send,*,player_callback=False):
     inbox.mkdir(parents=True,exist_ok=True)
     path=inbox/"code-docent-session.json"
     with (inbox/"code-docent.lock").open("a") as lock:
@@ -244,6 +246,7 @@ def run(name,args,inbox,send):
                 return {"content":[{"type":"text","text":json.dumps(values)}]}
             def save_queue():
                 tmp=manifest.with_suffix(".tmp");tmp.write_text(json.dumps(queue));os.replace(tmp,manifest)
+            geometry_ticket=[]
             def neutral(key):
                 view=state["views"][key]
                 image=Path(view["image"]).read_bytes()
@@ -253,6 +256,7 @@ def run(name,args,inbox,send):
                               target=[state["project"],definition["file"],definition["start"],definition["end"]],
                               reference=view["image"],sha256=hashlib.sha256(image).hexdigest())
                 if "screenOrigin" in view:geometry["origin"]=view["screenOrigin"]
+                geometry_ticket[:]=[geometry["ticket"]]
                 ack=send("lesson_image",{"geometry":json.dumps(geometry)})
                 return ack["content"][0]["text"]
             def source_box(item,symbol):
@@ -298,6 +302,9 @@ def run(name,args,inbox,send):
                 save_queue()
                 name="queued_begin"
             else:
+                owner=inbox/"voice-owner"
+                if event=="ended" and not player_callback and owner.exists() and owner.read_text()==args["token"]:
+                    raise ValueError("Only the local player may finish this cue")
                 if event=="ended" and (queue["phase"]!="active" or not playback.exists() or playback.read_text()!=args["token"]):
                     raise ValueError("Playback was not released")
                 if event not in {"start","stop","ended","resume","question","skip"}:raise ValueError("Unknown queue event")
@@ -307,6 +314,10 @@ def run(name,args,inbox,send):
                     cursor=int(args["index"])
                     if not 0<=cursor<=queue["items"][0]["index"]:raise ValueError("Question must refer to an existing or earlier scene")
                 permit.unlink(missing_ok=True);playback.unlink(missing_ok=True)
+                if event=="question" and cursor==queue["items"][0]["index"] and queue["phase"]=="active":
+                    queue.update(phase="question",token=uuid.uuid4().hex)
+                    save_queue();publish("追问中 · 保留原句")
+                    return response(index=cursor,ready=len(queue["items"]),token=queue["token"],paused=True)
                 key=queue["items"][0]["scene"]["function"] if queue and queue["phase"]=="active" else None
                 if event=="start" and not key:key=state["main"]
                 cleared=neutral(key) if key else None
@@ -334,8 +345,9 @@ def run(name,args,inbox,send):
                     publish("已预备")
                     item=items[0]["scene"];key=item["function"];view=state["views"][key]
                     file=state["defs"][key]["file"]
-                    verify_editor(state["project"],file,state["sources"][file])
+                    verify_editor(state["project"],file,state["sources"][file],background=True)
                     neutral(key)
+                    queue["drawing_ticket"]=geometry_ticket[0]
                     box=source_box(item,item.get("symbol"))
                     receipt=send("annotate",{"boxes":json.dumps([box])})
                     if receipt.get("isError") or receipt["content"][0]["text"]!="已标注 1 处":

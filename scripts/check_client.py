@@ -227,6 +227,9 @@ if __name__=="__main__":
         (base/"placement.json").write_text("[0,0,914,914,1.15]")
         turn=c.call("c_queue_sidebar",scenes=json.dumps(custom),markdown=str(sidebar))
         assert turn["ready"]==4 and turn["ink"] and not turn["audio_verified"]
+        (base/"voice-owner").write_text(turn["token"])
+        blocked(lambda:c.call("c_playback",event="ended",token=turn["token"]))
+        (base/"voice-owner").unlink()
         assert sidebar.read_text().count("已预备")==3 and "Sentence 4" not in sidebar.read_text()
         assert len(json.loads((base/"boxes.json").read_text()))==1
         assert (base/"speech-queue/4.png").is_file()

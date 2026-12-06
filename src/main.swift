@@ -30,8 +30,10 @@ class Picker: NSView {
 }
 class InkView:NSView {
     override var isFlipped:Bool {true}
-    var boxes=[[CGFloat]](){didSet{needsDisplay=true}}
+    var generation=0, drawnGeneration = -1
+    var boxes=[[CGFloat]](){didSet{generation += 1;needsDisplay=true}}
     override func draw(_ dirty:NSRect){
+        drawnGeneration=generation
         NSColor(calibratedRed:1,green:0.76,blue:0.39,alpha:0.96).setStroke()
         for (index,b) in boxes.enumerated() where b.count==4 {
             let phase=Double(index)*1.7
@@ -214,6 +216,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         if !panel.isVisible{panel.orderFrontRegardless()}
         glass.layoutSubtreeIfNeeded();panel.displayIfNeeded();status="three definitions visible"
     }
+    var lastDrawingTicket=""
     var presentationTicket=""
     var presentedImage:NSImage?
     var presentedRect=CGRect.zero
@@ -418,7 +421,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             referenceCrop=(geometry["reference"] as? String).flatMap{CIImage(contentsOf:URL(fileURLWithPath:$0))}?.clampedToExtent().cropped(to:crop)
             sceneTarget=geometry["target"] as? [Any] ?? []
             liveReadTicket=""
-            presentationTicket=ticket;presentedRect=target;presentedImage=img.image
+            lastDrawingTicket=ticket;presentationTicket=ticket;presentedRect=target;presentedImage=img.image
             presentationExpiry=Date(timeIntervalSince1970:expires)
             DispatchQueue.main.asyncAfter(deadline:.now()+0.06){[self] in
                 finish(visiblePresentation() ? "presented "+ticket : "Not visible")
@@ -589,6 +592,14 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     @objc func command(_ n:Notification){presentationTicket="";guard let a=n.userInfo?["args"] as? [String],let op=a.first else{return}
         switch op {
         case "lesson_neighbors":if a.count==2 {showNeighbors(a[1])}
+        case "confirm_ink":
+            status="Ink unavailable"
+            guard a.count==3, lastDrawingTicket==a[2], presentedImage != nil, img.image===presentedImage, panel.frame.equalTo(presentedRect), let requested=a[1].data(using:.utf8),
+                  let expected=try? JSONDecoder().decode([[CGFloat]].self,from:requested),
+                  ink.boxes==expected, !expected.isEmpty, onDesktopTwo(), panel.isVisible, panel.isOnActiveSpace,
+                  ink.window===panel, !ink.isHidden else{return}
+            ink.needsDisplay=true;ink.displayIfNeeded();CATransaction.flush()
+            if ink.drawnGeneration==ink.generation {status="drawn"}
         case "annotate":
             guard a.count==2,let data=a[1].data(using:.utf8),let boxes=try? JSONDecoder().decode([[CGFloat]].self,from:data) else{return}
             ink.boxes=boxes

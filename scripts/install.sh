@@ -11,7 +11,7 @@ pid=$(pgrep -fx "$app/Contents/MacOS/Lens" || true)
 if [[ -n "$pid" ]]; then kill "$pid"; fi
 cp "$tmp/Lens" "$app/Contents/MacOS/Lens"
 cp "$root/src/Info.plist" "$app/Contents/"
-cp "$root/src/"{main.swift,Optics.swift,lens_mcp.py,docent.py,source_walk.py} "$app/Contents/Resources/"
+cp "$root/src/"{main.swift,Optics.swift,lens_mcp.py,docent.py,source_walk.py,voice_service.py} "$app/Contents/Resources/"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-codex mcp add teaching-lens -- /usr/bin/python3 -B "$app/Contents/Resources/lens_mcp.py"
+codex mcp add teaching-lens -- /usr/bin/python3 -B "$root/src/lens_mcp.py"

@@ -31,6 +31,8 @@ schemas = {
 }
 
 schemas["c_source_walk"] = ("Teach from verified repository source. Pass an empty function to start at main, then the returned next qualified function on each handoff. Returns the actual body, direct calls, and separate native presentation status.", {"project":docent.TEXT,"function":docent.TEXT})
+schemas["c_voice_lesson"] = ("Prepare the four-cue source sidebar and start the independent local narrator. Control follow-ups through c_voice(question/resume). Returns player state, never advance based on chat text.", {"scenes":docent.TEXT,"markdown":docent.TEXT})
+schemas["c_voice"] = ("Control the independent offline Chinese narrator on the existing source sidebar queue. question pauses and can reference an earlier zero-based index; resume replays it. Empty index means current.", {"action":{"type":"string","enum":["start","question","resume","skip","stop","cancel","status"]},"index":docent.TEXT})
 schemas.update(docent.TOOLS)
 
 def call(name, args):
@@ -51,6 +53,13 @@ def call(name, args):
         elif not isinstance(v,str):
             raise ValueError(key)
         values.append(str(v))
+    if name=="c_voice_lesson":
+        prepared=json.loads(call("c_queue_sidebar",args)["content"][0]["text"])
+        import voice_service
+        return voice_service.request(inbox,dict(action="start",index="",expected=prepared["token"]))
+    if name=="c_voice":
+        import voice_service
+        return voice_service.request(inbox,args)
     if name=="c_source_walk":
         import source_walk
         return source_walk.run(args,inbox,call)
