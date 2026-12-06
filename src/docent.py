@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,9 +24,10 @@ TOOLS = {
     "c_view": ("Only for an explicit detail request: focus zooms into this scene; context restores the full-function view at the same lesson index.",{"mode":{"type":"string","enum":["focus","context"]}}),
     "lens_read": ("Read only the currently displayed lens interior as an MCP image. Pass the fresh scene ticket for live verification before speaking, or an empty ticket to inspect the visible lens without speech. Inspect image and metadata before c_release.", {"ticket":TEXT}),
     "c_release": ("Only immediately before speech: consume the one-use ticket after verifying the foreground editor document and actual rendered scene again. Speak only the returned speech. A failure or expired ticket requires presenting the scene again.",{"ticket":TEXT}),
+    "c_word_cue": ("On an actual host word-boundary or explicit spoken handoff, append one symbol outline in the active source-sidebar scene. Ordinals start at 1 after the initial mark. Send the current scene token and the exact source identifier.", {"token":TEXT,"ordinal":TEXT,"symbol":TEXT}),
     "c_queue_sidebar": ("Prepare a source-based queue, export its current four entries to a local Markdown path and automatically apply only its first native ink mark. Send c_playback ended/skip/stop to update it. An ink receipt does not verify visibility or audio.", {"scenes":TEXT,"markdown":TEXT}),
     "c_queue_prepare": ("Prepare a sentence-level queue on the current project. JSON scenes carry a bound function, phase, inclusive start/end, speech and optional symbol or marks. Clears old ink and returns an opaque ready token.", {"scenes":TEXT}),
-    "c_playback": ("Prepare four scene packets with start. Only begin with the ready token presents the first packet. Verify its ticket via lens_read and c_release. On actual playback completion send ended with playback_token; the next packet stays dark until begin. Skip or stop invalidates the old token.", {"event":{"type":"string","enum":["start","begin","ended","skip","stop"]},"token":TEXT}),
+    "c_playback": ("Prepare four scene packets with start. Only begin with the ready token presents the first packet. Verify its ticket via lens_read and c_release. On actual playback completion send ended with playback_token; the next packet stays dark until begin. Skip or stop invalidates the old token.", {"event":{"type":"string","enum":["start","begin","ended","delivered","skip","stop"]},"token":TEXT}),
     "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Do not speak. Inspect lens_read, then call c_release immediately before speech. In a continuous tour use c_playback for automatic handoffs.", {"action": TEXT}),
     "c_aside": ("Answer a follow-up, example or format question on the same scene. Provide speech and a short system-font note for the reserved blank margin. No cursor advancement.", {"speech": TEXT, "note": TEXT}),
 }
@@ -208,11 +210,11 @@ def run(name,args,inbox,send):
         queue_dir=inbox/"speech-queue"
         manifest=queue_dir/"queue.json"
         queued=None
-        if manifest.exists() and name not in {"c_playback","c_queue_prepare","c_queue_sidebar","lens_read","c_release"}:
+        if manifest.exists() and name not in {"c_playback","c_queue_prepare","c_queue_sidebar","c_word_cue","lens_read","c_release"}:
             raise ValueError("Stop the active speech queue before changing the scene")
-        if name in {"c_playback","c_queue_prepare","c_queue_sidebar"}:
+        if name in {"c_playback","c_queue_prepare","c_queue_sidebar","c_word_cue"}:
             custom=json.loads(args["scenes"]) if name in {"c_queue_prepare","c_queue_sidebar"} else None
-            event="start" if custom is not None else args["event"]
+            event="start" if custom is not None else ("word" if name=="c_word_cue" else args["event"])
             queue=json.loads(manifest.read_text()) if manifest.exists() else {}
             playlist=custom if custom is not None else (state.get("scenes",[]) if event=="start" else queue.get("playlist",[]))
             sidebar=args.get("markdown") if event=="start" else queue.get("markdown")
@@ -252,10 +254,39 @@ def run(name,args,inbox,send):
                 if "screenOrigin" in view:geometry["origin"]=view["screenOrigin"]
                 ack=send("lesson_image",{"geometry":json.dumps(geometry)})
                 return ack["content"][0]["text"]
+            def source_box(item,symbol):
+                view=state["views"][item["function"]]
+                file=state["defs"][item["function"]]["file"]
+                left,top,width,height=scene_bounds(state,dict(item,phase="block"))
+                if symbol:
+                    rows=state["sources"][file].splitlines()[item["start"]-1:item["end"]]
+                    offset=next(i for i,row in enumerate(rows) if re.search(r"(?<!\w)"+re.escape(symbol)+r"(?!\w)",row))
+                    row=rows[offset].expandtabs(4)
+                    top+=offset*view["pitch"];height=view["pitch"]
+                    left=view["x"]+re.search(r"(?<!\w)"+re.escape(symbol)+r"(?!\w)",row).start()*view["advance"]
+                    width=len(symbol)*view["advance"]
+                _,_,w,h,z=json.loads((inbox/"placement.json").read_text())
+                return [(left-w/2)*z+w/2,(top-h/2)*z+h/2,width*z,height*z]
             if event!="start" and not queue:
                 raise ValueError("No prepared queue")
             if event not in {"start","stop"} and (not args["token"] or args["token"]!=queue.get("token")):
                 raise ValueError("Stale queue event")
+            if event=="word":
+                if not sidebar or queue["phase"]!="active":raise ValueError("No active source scene")
+                if int(args["ordinal"])!=queue.get("word",0)+1:raise ValueError("Out-of-order word event")
+                item=queue["items"][0]["scene"]
+                file=state["defs"][item["function"]]["file"]
+                verify_editor(state["project"],file,state["sources"][file])
+                if not re.fullmatch(r"[A-Za-z_]\w*",args["symbol"]):raise ValueError("Expected source identifier")
+                box=source_box(item,args["symbol"])
+                boxes=queue["boxes"]+[box] if box not in queue["boxes"] else queue["boxes"]
+                ack=send("annotate",{"boxes":json.dumps(boxes)})
+                if ack.get("isError") or ack["content"][0]["text"]!=f"已标注 {len(boxes)} 处":
+                    raise ValueError("Word annotation not acknowledged")
+                queue.update(word=int(args["ordinal"]),boxes=boxes);save_queue()
+                return response(index=queue["items"][0]["index"],word=queue["word"],marks=len(boxes))
+            if event=="delivered" and (not sidebar or queue["phase"]!="active"):
+                raise ValueError("Explicit delivery requires an active source cue")
             if event=="begin":
                 if queue["phase"]!="ready":raise ValueError("Scene already begun")
                 queued=queue["items"][0]
@@ -266,7 +297,7 @@ def run(name,args,inbox,send):
             else:
                 if event=="ended" and (queue["phase"]!="active" or not playback.exists() or playback.read_text()!=args["token"]):
                     raise ValueError("Playback was not released")
-                if event not in {"start","stop","ended","skip"}:raise ValueError("Unknown queue event")
+                if event not in {"start","stop","ended","delivered","skip"}:raise ValueError("Unknown queue event")
                 permit.unlink(missing_ok=True);playback.unlink(missing_ok=True)
                 cursor=0 if event=="start" else queue["items"][0]["index"]+1
                 key=queue["items"][0]["scene"]["function"] if queue and queue["phase"]=="active" else None
@@ -298,23 +329,16 @@ def run(name,args,inbox,send):
                     file=state["defs"][key]["file"]
                     verify_editor(state["project"],file,state["sources"][file])
                     neutral(key)
-                    left,top,width,height=scene_bounds(state,dict(item,phase="block"))
-                    symbol=item.get("symbol")
-                    if symbol:
-                        rows=state["sources"][file].splitlines()[item["start"]-1:item["end"]]
-                        offset=next(i for i,row in enumerate(rows) if symbol in row)
-                        row=rows[offset].expandtabs(4)
-                        top+=offset*view["pitch"];height=view["pitch"]
-                        left=view["x"]+row.index(symbol)*view["advance"]
-                        width=len(symbol)*view["advance"]
-                    _,_,w,h,z=json.loads((inbox/"placement.json").read_text())
-                    box=[(left-w/2)*z+w/2,(top-h/2)*z+h/2,width*z,height*z]
+                    box=source_box(item,item.get("symbol"))
                     receipt=send("annotate",{"boxes":json.dumps([box])})
                     if receipt.get("isError") or receipt["content"][0]["text"]!="已标注 1 处":
                         publish("标注未确认")
                         raise ValueError("Native ink was not acknowledged")
-                    queue["phase"]="active";save_queue()
+                    queue.update(phase="active",word=0,boxes=[box]);save_queue()
                     playback.write_text(queue["token"]);publish("当前 · 原生标注已提交")
+                    following=cursor+len(items)
+                    if following<len(playlist):
+                        render(state,playlist[following],"",queue_dir/f"{following}.png")
                     return response(ready=len(items),index=cursor,token=queue["token"],ink=True,visibility_verified=False,audio_verified=False)
                 return response(ready=len(items),index=cursor,token=queue["token"],clear_receipt=cleared)
         elif name not in {"lens_read","c_release"}:

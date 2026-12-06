@@ -229,6 +229,10 @@ if __name__=="__main__":
         assert turn["ready"]==4 and turn["ink"] and not turn["audio_verified"]
         assert sidebar.read_text().count("已预备")==3 and "Sentence 4" not in sidebar.read_text()
         assert len(json.loads((base/"boxes.json").read_text()))==1
+        assert (base/"speech-queue/4.png").is_file()
+        word=c.call("c_word_cue",token=turn["token"],ordinal="1",symbol="printf")
+        assert word["marks"]==2 and word["word"]==1
+        blocked(lambda:c.call("c_word_cue",token=turn["token"],ordinal="1",symbol="printf"))
         turn=c.call("c_playback",event="ended",token=turn["token"])
         assert turn["ready"]==4 and "Sentence 0" not in sidebar.read_text() and "Sentence 4" in sidebar.read_text()
         c.call("c_playback",event="stop",token=turn["token"])
