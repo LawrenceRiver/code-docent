@@ -128,6 +128,7 @@ final class LensStreamOutput:NSObject,SCStreamOutput,SCStreamDelegate {
     }
     func stream(_ stream:SCStream,didStopWithError error:Error){stopped?(stream)}
 }
+private final class TransportPanel:NSPanel {override var canBecomeKey:Bool {false};override var canBecomeMain:Bool {false}}
 class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
 @MainActor class Lens:NSObject,NSApplicationDelegate {
     lazy var panel=KeyPanel(contentRect:NSRect(x:100,y:120,width:520,height:310),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
@@ -135,10 +136,122 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     let ink=InkView()
     let rim=CAShapeLayer()
     var strips=[NSPanel]()
+    private let transport=TransportPanel(contentRect:NSRect(x:0,y:0,width:278,height:336),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+    var transportAction="", transportToken="", pointsToken=""
+    let pointsScroll=NSScrollView(), keywords=NSTextField(wrappingLabelWithString:""), exampleImage=NSImageView()
+    var pointButtons=[NSButton](), selectedPoint=0
+    var controls=[NSButton]()
+    var transportProcess:Process?
+    func setupTransport(){
+        transport.isOpaque=false;transport.backgroundColor = .clear
+        transport.isReleasedWhenClosed=false;transport.hidesOnDeactivate=false
+        let container=NSView(frame:NSRect(x:0,y:0,width:278,height:336))
+        container.wantsLayer=true;container.layer?.cornerRadius=12
+        container.layer?.backgroundColor=NSColor(white:0.14,alpha:0.94).cgColor
+        for (index,symbol) in ["play.fill","backward.end.fill","forward.end.fill","square.stack.3d.up.fill","speaker.wave.2.fill"].enumerated(){
+            let button=NSButton(frame:NSRect(x:2,y:index==0 ? 286 : 286-39*index,width:44,height:index==0 ? 44 : 37))
+            button.isBordered=false;button.imagePosition = .imageOnly
+            button.image=NSImage(systemSymbolName:symbol,accessibilityDescription:nil) ?? NSImage(systemSymbolName:"square.stack",accessibilityDescription:nil)
+            button.contentTintColor = .white;button.tag=index
+            button.toolTip=["继续讲解","上一步：重讲上一代码块","跳过当前代码块","跳过当前页或函数","讲解静音"][index]
+            if index==0 {
+                button.wantsLayer=true;button.layer?.cornerRadius=10
+                button.layer?.backgroundColor=NSColor(calibratedRed:0.96,green:0.81,blue:0.51,alpha:1).cgColor
+                button.contentTintColor = .black
+                button.symbolConfiguration=NSImage.SymbolConfiguration(pointSize:21,weight:.bold)
+            }
+            button.setAccessibilityLabel(button.toolTip)
+            button.target=self;button.action=#selector(transportClick(_:))
+            container.addSubview(button);controls.append(button)
+        }
+        pointsScroll.frame=NSRect(x:52,y:184,width:220,height:145)
+        pointsScroll.hasVerticalScroller=true;pointsScroll.drawsBackground=false
+        keywords.frame=NSRect(x:58,y:138,width:208,height:42);keywords.font = .systemFont(ofSize:13)
+        keywords.textColor = .white;keywords.maximumNumberOfLines=3
+        exampleImage.frame=NSRect(x:52,y:7,width:220,height:128);exampleImage.imageScaling = .scaleProportionallyUpOrDown
+        for view:NSView in [pointsScroll,keywords,exampleImage] {container.addSubview(view)}
+        transport.contentView=container
+        transport.level=panel.level;transport.collectionBehavior=panel.collectionBehavior
+    }
+    func positionTransport(){
+        let r=panel.frame,screen=panel.screen?.visibleFrame ?? r
+        let x=r.maxX+6+278<=screen.maxX ? r.maxX+6 : max(screen.minX,r.minX-284)
+        transport.setFrameOrigin(CGPoint(x:x,y:max(screen.minY,min(r.midY-168,screen.maxY-336))))
+    }
+    func updateTransport(){
+        guard !controls.isEmpty else{return}
+        let data=try? Data(contentsOf:inbox.appendingPathComponent("voice-button.json"))
+        let state=data.flatMap{try? JSONDecoder().decode([String:String].self,from:$0)}
+        transportAction=state?["action"] ?? "";transportToken=state?["token"] ?? ""
+        guard ["resume","pause","replay"].contains(transportAction),panel.isVisible else{
+            if transport.parent != nil{panel.removeChildWindow(transport)}
+            transport.orderOut(nil);return
+        }
+        if pointsToken != transportToken,
+           let data=try? Data(contentsOf:inbox.appendingPathComponent("teaching-points.json")),
+           let plan=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+           plan["token"] as? String==transportToken,
+           let points=plan["points"] as? [[String:Any]] {
+            pointsToken=transportToken
+            let selected=plan["selected"] as? Int
+            selectedPoint=selected ?? 0
+            let height=max(145,CGFloat(points.count)*27)
+            let list=NSView(frame:NSRect(x:0,y:0,width:204,height:height))
+            pointButtons=[]
+            for (offset,point) in points.enumerated() {
+                guard let index=point["index"] as? Int,let title=point["title"] as? String else{continue}
+                let button=NSButton(frame:NSRect(x:2,y:height-CGFloat(offset+1)*27,width:200,height:26))
+                button.isBordered=false;button.alignment = .left;button.imagePosition = .imageLeading
+                button.image=NSImage(systemSymbolName:selected==index ? "circle.inset.filled":"circle",accessibilityDescription:nil)
+                button.title=" "+title;button.font = .systemFont(ofSize:12,weight:selected==index ? .semibold:.regular)
+                button.contentTintColor=selected==index ? .systemYellow:.white
+                button.tag=index;button.target=self;button.action=#selector(jumpPoint(_:))
+                button.toolTip="从这里重讲："+title;button.setAccessibilityLabel(button.toolTip)
+                list.addSubview(button);pointButtons.append(button)
+            }
+            pointsScroll.documentView=list
+            if let active=pointButtons.first(where:{$0.tag==selected}) {list.scrollToVisible(active.frame)}
+            let media=plan["visual"] as? [String:Any]
+            keywords.stringValue=(media?["keywords"] as? [String] ?? []).joined(separator:"  ·  ")
+            exampleImage.image=nil
+            if let path=media?["image"] as? String,path.hasPrefix("/") {exampleImage.image=NSImage(contentsOfFile:path)}
+            exampleImage.setAccessibilityLabel(media?["alt"] as? String)
+        }
+        let pause=transportAction=="pause"
+        controls[0].image=NSImage(systemSymbolName:pause ? "pause.fill":"play.fill",accessibilityDescription:nil)
+        controls[0].toolTip=pause ? "暂停讲解":(transportAction=="replay" ? "重讲当前块":"从当前句继续");controls[0].setAccessibilityLabel(controls[0].toolTip)
+        controls[1].isEnabled=state?["back"]=="yes"
+        controls[1].toolTip=controls[1].isEnabled ? "上一步：重讲上一代码块" : "已在第一个代码块"
+        controls[1].setAccessibilityLabel(controls[1].toolTip)
+        let muted=state?["muted"]=="yes"
+        controls[4].image=NSImage(systemSymbolName:muted ? "speaker.slash.fill":"speaker.wave.2.fill",accessibilityDescription:nil)
+        controls[4].toolTip=muted ? "取消讲解静音":"讲解静音";controls[4].setAccessibilityLabel(controls[4].toolTip)
+        if !transport.isVisible && panel.isOnActiveSpace {
+            positionTransport();panel.addChildWindow(transport,ordered:.above)
+            transport.collectionBehavior=panel.collectionBehavior
+        }
+    }
+    @objc func transportClick(_ button:NSButton){
+        guard transportProcess?.isRunning != true,!transportToken.isEmpty,
+              let path=Bundle.main.path(forResource:"voice_button",ofType:"py") else{return}
+        let actions=[transportAction=="pause" ? "question":(transportAction=="replay" ? "jump":"resume"),"previous","skip_block","skip_page",controls[4].toolTip=="取消讲解静音" ? "unmute":"mute"]
+        let action=actions[button.tag]
+        sendTransport(action,index:action=="jump" ? String(selectedPoint):"",path:path)
+    }
+    @objc func jumpPoint(_ button:NSButton){
+        guard let path=Bundle.main.path(forResource:"voice_button",ofType:"py"),pointsToken==transportToken else{return}
+        sendTransport("jump",index:String(button.tag),path:path)
+    }
+    func sendTransport(_ action:String,index:String,path:String){
+        guard transportProcess?.isRunning != true else{return}
+        let proc=Process();proc.executableURL=URL(fileURLWithPath:"/usr/bin/python3")
+        proc.arguments=["-B",path,action,transportToken,index];proc.standardOutput=FileHandle.nullDevice;proc.standardError=FileHandle.nullDevice
+        transportProcess=proc;try? proc.run()
+    }
     var pinned=true
     func togglePin(){
         pinned.toggle()
-        for w in [panel]+strips {w.level=pinned ? .floating : .normal}
+        for w in [panel,transport]+strips {w.level=pinned ? .floating : .normal}
         for w in strips {if let h=w.contentView as? DragStrip {h.pinned=pinned;h.needsDisplay=true}}
     }
     func edges(_ w:CGFloat,_ h:CGFloat)->[CGRect]{
@@ -151,6 +264,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         for (strip,edge) in zip(strips,edges(r.width,r.height)){
             strip.setFrame(edge.offsetBy(dx:r.minX,dy:r.minY),display:true)
         }
+        positionTransport()
         ink.boxes=[]
         revision += 1
     }
@@ -213,8 +327,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             text.scrollRangeToVisible(NSRange(location:0,length:0))
         }
         glass.addSubview(stack);comparison=stack;panel.ignoresMouseEvents=false
-        if !panel.isVisible{panel.orderFrontRegardless()}
-        glass.layoutSubtreeIfNeeded();panel.displayIfNeeded();status="three definitions visible"
+        glass.layoutSubtreeIfNeeded();panel.displayIfNeeded();status=panel.isVisible && panel.isOnActiveSpace ? "three definitions visible" : "three definitions prepared"
     }
     var lastDrawingTicket=""
     var presentationTicket=""
@@ -368,12 +481,12 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         }
         return false
     }
-    func commitScene(_ options:String,reply:URL){
+    func commitScene(_ options:String,reply:URL,passive:Bool=false){
         func finish(_ text:String){try? Data(text.utf8).write(to:reply,options:.atomic);lessonBusy=false}
         guard let d=options.data(using:.utf8),let geometry=try? JSONSerialization.jsonObject(with:d) as? [String:Any],
               let ticket=geometry["ticket"] as? String,ticket.count==32,
               let expires=geometry["expires"] as? Double,expires>Date().timeIntervalSince1970,
-              onDesktopTwo(),let bounds=geometry["bounds"] as? [CGFloat],let data=try? Data(contentsOf:inbox.appendingPathComponent("lesson.png")),
+              onDesktopTwo(),(!passive || (panel.isOnActiveSpace && panel.isVisible)),let bounds=geometry["bounds"] as? [CGFloat],let data=try? Data(contentsOf:inbox.appendingPathComponent(passive ? "source-cache-"+(geometry["sha256"] as? String ?? "")+".png" : "lesson.png")),
               SHA256.hash(data:data).map({String(format:"%02x",$0)}).joined()==geometry["sha256"] as? String,
               let source=CIImage(data:data) else{finish("Invalid teaching frame");return}
         liveTeaching = liveTeaching || (frozen==nil && nativeFrameSequence>0 && Date().timeIntervalSince(nativeFrameAt)<0.75)
@@ -408,9 +521,12 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             let area=source.clampedToExtent().cropped(to:crop)
             showScene(area,frame:frame)
         }
-        if !panel.isVisible{panel.orderFrontRegardless()}
+        // Teaching updates never raise a hidden or inactive panel.
         func complete(){
             img.image=nil;zoom=targetZoom;display(target);panel.displayIfNeeded();CATransaction.flush()
+            if passive,let boxes=geometry["boxes"] as? [[CGFloat]] {
+                ink.boxes=boxes;ink.displayIfNeeded();CATransaction.flush()
+            }
             let density=source.extent.width/914
             let crop=target.offsetBy(dx:-base.minX,dy:-base.minY).applying(CGAffineTransform(scaleX:density,y:density))
             if let raw=optics.context.pngRepresentation(of:source.clampedToExtent().cropped(to:crop),format:.RGBA8,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!) {
@@ -424,7 +540,11 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             lastDrawingTicket=ticket;presentationTicket=ticket;presentedRect=target;presentedImage=img.image
             presentationExpiry=Date(timeIntervalSince1970:expires)
             DispatchQueue.main.asyncAfter(deadline:.now()+0.06){[self] in
-                finish(visiblePresentation() ? "presented "+ticket : "Not visible")
+                if passive {
+                    let visible=visiblePresentation()
+                    let drawn=ink.drawnGeneration==ink.generation
+                    finish((visible && drawn ? "visible " : (drawn ? "drawn " : "cached "))+(geometry["revision"] as? String ?? ""))
+                } else {finish(visiblePresentation() ? "presented "+ticket : "Not visible")}
             }
         }
         if start.equalTo(target){complete();return}
@@ -533,6 +653,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             strip.collectionBehavior=panel.collectionBehavior
             strip.orderFrontRegardless()
         }
+        setupTransport()
         requestedLive=FileManager.default.fileExists(atPath:inbox.appendingPathComponent("live-request").path)
         restoreScene()
         panel.orderFrontRegardless()
@@ -542,8 +663,23 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         if !CGPreflightScreenCaptureAccess(){status="框选时需授权屏幕录制"}
     }
     let inbox=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/TeachingLens")
+    var lastSourceRevision=""
+    func refreshSourceSurface(){
+        guard panel.isVisible,panel.isOnActiveSpace,onDesktopTwo(),
+              let data=try? Data(contentsOf:inbox.appendingPathComponent("source-surface.json")),
+              var packet=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+              let revision=packet["revision"] as? String,revision != lastSourceRevision else{return}
+        packet["expires"]=Date().timeIntervalSince1970+12
+        guard let bytes=try? JSONSerialization.data(withJSONObject:packet),
+              let options=String(data:bytes,encoding:.utf8) else{return}
+        lastSourceRevision=revision
+        commitScene(options,reply:inbox.appendingPathComponent("source-view-receipt"),passive:true)
+    }
     func receive(){
+        updateTransport()
         for w in strips {(w.contentView as? DragStrip)?.updatePin()}
+        guard !lessonBusy else{return}
+        refreshSourceSurface()
         guard !lessonBusy else{return}
         if !presentationTicket.isEmpty && !visiblePresentation(){presentationTicket="";liveReadTicket=""}
         let fm=FileManager.default
@@ -592,6 +728,9 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     @objc func command(_ n:Notification){presentationTicket="";guard let a=n.userInfo?["args"] as? [String],let op=a.first else{return}
         switch op {
         case "lesson_neighbors":if a.count==2 {showNeighbors(a[1])}
+        case "transport_status":
+            let hit=controls.allSatisfy{b in guard let v=transport.contentView else{return false};return v.hitTest(CGPoint(x:b.frame.midX,y:b.frame.midY))===b}
+            status="action=\(transportAction) visible=\(transport.isVisible) child=\(transport.parent===panel) hits=\(hit) controls=\(controls.count) points=\(pointButtons.count) picture=\(exampleImage.image != nil) active=\(transport.isOnActiveSpace)"
         case "confirm_ink":
             status="Ink unavailable"
             guard a.count==3, lastDrawingTicket==a[2], presentedImage != nil, img.image===presentedImage, panel.frame.equalTo(presentedRect), let requested=a[1].data(using:.utf8),
@@ -607,7 +746,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         case "space_mode":
             guard a.count==2,["current","all"].contains(a[1]) else{return}
             let behavior:NSWindow.CollectionBehavior = a[1]=="all" ? [.canJoinAllSpaces,.fullScreenAuxiliary] : [.managed,.fullScreenNone]
-            for w in [panel]+strips+picks {w.collectionBehavior=behavior}
+            for w in [panel,transport]+strips+picks {w.collectionBehavior=behavior}
             status="mode="+a[1]+" flags="+String(panel.collectionBehavior.rawValue)+" components="+String(([panel]+strips+picks).filter{$0.collectionBehavior==behavior}.count)
         case "snapshot":
             liveTeaching=false

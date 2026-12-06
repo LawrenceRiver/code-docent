@@ -42,6 +42,7 @@ if __name__=="__main__":
         base=root/"session"
         server=root/"lens_mcp.py"
         shutil.copyfile(source/"docent.py",root/"docent.py")
+        shutil.copyfile(source/"voice_service.py",root/"voice_service.py")
         module=root/"docent.py"
         fake=module.read_text()
         a=fake.index("    script = ",fake.index("def verify_editor"))
@@ -231,7 +232,7 @@ if __name__=="__main__":
         blocked(lambda:c.call("c_playback",event="ended",token=turn["token"]))
         (base/"voice-owner").unlink()
         assert sidebar.read_text().count("已预备")==3 and "Sentence 4" not in sidebar.read_text()
-        assert len(json.loads((base/"boxes.json").read_text()))==1
+        assert len(json.loads((base/"source-surface.json").read_text())["boxes"])==1
         assert (base/"speech-queue/4.png").is_file()
         word=c.call("c_word_cue",token=turn["token"],ordinal="1",symbol="printf")
         assert word["marks"]==2 and word["word"]==1
@@ -251,6 +252,24 @@ if __name__=="__main__":
         assert turn["index"]==1 and turn["speech"]=="Sentence 1"
         blocked(lambda:c.call("c_playback",event="ended",token=old))
         c.call("c_playback",event="stop",token=turn["token"])
-        assert "已停止" in sidebar.read_text() and json.loads((base/"boxes.json").read_text())==[]
+        assert "已停止" in sidebar.read_text() and json.loads((base/"source-surface.json").read_text())["boxes"]==[]
+        grouped=[dict(scene,page=("first" if i<3 else "second"),block=("a" if i<2 else "b"),members=["甲组","乙组"],details={"example":"按键查询"}) for i,scene in enumerate(custom)]
+        for pause in [False,True]:
+            for action,wanted in [("skip_block",2),("skip_page",3)]:
+                turn=c.call("c_queue_sidebar",scenes=json.dumps(grouped),markdown=str(sidebar))
+                assert "甲组、乙组" in sidebar.read_text() and "按键查询" in sidebar.read_text()
+                assert (base/"lesson.png").read_bytes()!=Path(views["main.c:main"]["image"]).read_bytes()
+                if pause:turn=c.call("c_queue_question",token=turn["token"],index="0")
+                old=turn["token"]
+                turn=c.call("c_playback",event=action,token=old)
+                assert turn["index"]==wanted and bool(turn.get("paused"))==pause
+                blocked(lambda:c.call("c_playback",event="ended",token=old))
+                if pause:
+                    turn=c.call("c_playback",event="resume",token=turn["token"])
+                    assert turn["index"]==wanted
+                if wanted==3:
+                    turn=c.call("c_playback",event="skip_page",token=turn["token"])
+                    assert turn["finished"]
+                else:c.call("c_playback",event="stop",token=turn["token"])
     c.close()
     print("Verified discovery, overview, symbol, in-place aside, skip, recap, definition and reload")

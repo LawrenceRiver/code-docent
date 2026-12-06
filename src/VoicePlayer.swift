@@ -1,8 +1,5 @@
 import Foundation
 import AVFAudio
-import AppKit
-
-NSApplication.shared.setActivationPolicy(.prohibited)
 
 final class Playback: NSObject, AVAudioPlayerDelegate {
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -13,9 +10,11 @@ final class Playback: NSObject, AVAudioPlayerDelegate {
 }
 
 // Use an exact installed Mandarin voice. An unavailable voice must not fall back.
-if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "synthesize" {
-    let id = "com.apple.voice.compact.zh-CN.Tingting"
-    guard let voice = AVSpeechSynthesisVoice(identifier: id), voice.language == "zh-CN",
+if [4,5].contains(CommandLine.arguments.count) && CommandLine.arguments[1] == "synthesize" {
+    let language = CommandLine.arguments.count==5 ? CommandLine.arguments[4] : "zh-CN"
+    guard ["zh-CN","en-US"].contains(language) else {exit(4)}
+    let id = language=="zh-CN" ? "com.apple.voice.compact.zh-CN.Tingting" : "com.apple.voice.compact.en-US.Samantha"
+    guard let voice = AVSpeechSynthesisVoice(identifier: id), voice.language == language,
           let pace = Float(CommandLine.arguments[3]), (0.6...1.2).contains(pace),
           let text = String(data: FileHandle.standardInput.readDataToEndOfFile(), encoding: .utf8),
           !text.isEmpty else { exit(4) }
@@ -43,10 +42,19 @@ if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "synthesize" 
     }
     RunLoop.main.run()
 }
-guard CommandLine.arguments.count == 2 else { exit(4) }
+guard [2,3,4].contains(CommandLine.arguments.count) else { exit(4) }
 
 let delegate = Playback()
 let player = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
 player.delegate = delegate
+if CommandLine.arguments.count>=3 {
+    let flag=CommandLine.arguments[2]
+    func syncVolume(){player.volume=FileManager.default.fileExists(atPath:flag) ? 0 : 1}
+    syncVolume()
+    Timer.scheduledTimer(withTimeInterval:0.04,repeats:true){_ in syncVolume()}
+}
 guard player.play() else { exit(3) }
+if CommandLine.arguments.count==4 {
+    try Data("started".utf8).write(to:URL(fileURLWithPath:CommandLine.arguments[3]),options:.atomic)
+}
 RunLoop.main.run()

@@ -24,11 +24,12 @@ TOOLS = {
     "c_view": ("Only for an explicit detail request: focus zooms into this scene; context restores the full-function view at the same lesson index.",{"mode":{"type":"string","enum":["focus","context"]}}),
     "lens_read": ("Read only the currently displayed lens interior as an MCP image. Pass the fresh scene ticket for live verification before speaking, or an empty ticket to inspect the visible lens without speech. Inspect image and metadata before c_release.", {"ticket":TEXT}),
     "c_release": ("Only immediately before speech: consume the one-use ticket after verifying the foreground editor document and actual rendered scene again. Speak only the returned speech. A failure or expired ticket requires presenting the scene again.",{"ticket":TEXT}),
+    "c_queue_jump": ("Present a chosen semantic block at its first cue, including a currently active block. Pass the current token and a zero-based cue index.",{"token":TEXT,"index":TEXT}),
     "c_queue_question": ("Pause for a question and point back to its zero-based scene index in this queue. Pass the live token; a fresh token invalidates prior playback events. Resume repeats this scene. Do not synthesize an ended event from text, timing or the aside ending.", {"token":TEXT,"index":TEXT}),
     "c_word_cue": ("On an actual host word-boundary or explicit spoken handoff, append one symbol outline in the active source-sidebar scene. Ordinals start at 1 after the initial mark. Send the current scene token and the exact source identifier.", {"token":TEXT,"ordinal":TEXT,"symbol":TEXT}),
     "c_queue_sidebar": ("Prepare a source-based queue, export its current four entries to a local Markdown path and automatically apply only its first native ink mark. Send c_playback ended/skip/stop to update it. An ink receipt does not verify visibility or audio.", {"scenes":TEXT,"markdown":TEXT}),
     "c_queue_prepare": ("Prepare a sentence-level queue on the current project. JSON scenes carry a bound function, phase, inclusive start/end, speech and optional symbol or marks. Clears old ink and returns an opaque ready token.", {"scenes":TEXT}),
-    "c_playback": ("Prepare four scene packets with start. Only begin with the ready token presents the first packet. Verify its ticket via lens_read and c_release. On actual playback completion send ended with playback_token; the next packet stays dark until begin. Skip or stop invalidates the old token.", {"event":{"type":"string","enum":["start","begin","ended","resume","skip","stop"]},"token":TEXT}),
+    "c_playback": ("Prepare four scene packets with start. Only begin with the ready token presents the first packet. Verify its ticket via lens_read and c_release. On actual playback completion send ended with playback_token; the next packet stays dark until begin. Skip or stop invalidates the old token.", {"event":{"type":"string","enum":["start","begin","ended","resume","skip","skip_block","skip_page","previous","stop"]},"token":TEXT}),
     "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Do not speak. Inspect lens_read, then call c_release immediately before speech. In a continuous tour use c_playback for automatic handoffs.", {"action": TEXT}),
     "c_aside": ("Answer a follow-up, example or format question on the same scene. Provide speech and a short system-font note for the reserved blank margin. No cursor advancement.", {"speech": TEXT, "note": TEXT}),
 }
@@ -131,7 +132,7 @@ def render(state,scene,note,target):
     width=int.from_bytes(png[16:20],"big")
     height=int.from_bytes(png[20:24],"big")
     if width!=height:raise ValueError("Capture must match the square lens frame")
-    if scene["phase"]=="overview" and not note:
+    if scene["phase"]=="overview" and not note and not scene.get("members"):
         target.write_bytes(png)
         return
     image=base64.b64encode(png).decode("ascii")
@@ -174,6 +175,19 @@ def render(state,scene,note,target):
                 spot=(left,cy+4);break
         if not spot:raise ValueError("No blank margin fits the note; shorten it")
         svg.append(f'<text x="{spot[0]}" y="{spot[1]}" font-family="PingFang SC,-apple-system,BlinkMacSystemFont,sans-serif" font-weight="400" font-size="13" fill="#8de1cf">{escape(note)}</text>')
+    members=scene.get("members",[])
+    if members:
+        if not isinstance(members,list) or any(not isinstance(v,str) or not v.strip() for v in members):
+            raise ValueError("Expected concrete collection member names")
+        label="、".join(members)
+        need=16*sum(1 if ord(c)>127 else .65 for c in label)+18
+        for line in range(d["start"],d["end"]+1):
+            y=row_y(line)
+            left=max(405,x0+len(lines[line-1].expandtabs(4))*advance+20)
+            if 78<y<832 and left+need<840:
+                svg.append(f'<text x="{left}" y="{y+4}" font-family="PingFang SC,sans-serif" font-size="15" fill="#8de1cf">{escape(label)}</text>')
+                break
+        else:raise ValueError("No empty source margin for these collection members")
     svg.append("</svg>")
     renderer=shutil.which("rsvg-convert") or "/opt/homebrew/bin/rsvg-convert"
     subprocess.run([renderer,"-o",str(target)],input="".join(svg).encode(),check=True)
@@ -201,6 +215,20 @@ def check_receipt(reply,ticket,phase,deadline):
     if time.time()>deadline or reply.get("isError") or reply.get("content",[{}])[0].get("text")!=expected:
         raise ValueError("Visual verification failed or expired; present the scene again")
 
+def scene_boundary(scene):
+    return (scene["function"],scene.get("page",scene["function"]),scene.get("block",(scene["start"],scene["end"])))
+
+
+def previous_block(queue):
+    scenes=queue["playlist"];i=queue["items"][0]["index"]
+    current=scene_boundary(scenes[i])
+    while i>=0 and scene_boundary(scenes[i])==current:i-=1
+    if i<0:return None
+    previous=scene_boundary(scenes[i])
+    while i>0 and scene_boundary(scenes[i-1])==previous:i-=1
+    return i
+
+
 def run(name,args,inbox,send,*,player_callback=False):
     inbox.mkdir(parents=True,exist_ok=True)
     path=inbox/"code-docent-session.json"
@@ -213,11 +241,11 @@ def run(name,args,inbox,send,*,player_callback=False):
         queue_dir=inbox/"speech-queue"
         manifest=queue_dir/"queue.json"
         queued=None
-        if manifest.exists() and name not in {"c_playback","c_queue_prepare","c_queue_sidebar","c_word_cue","c_queue_question","lens_read","c_release"}:
+        if manifest.exists() and name not in {"c_playback","c_queue_prepare","c_queue_sidebar","c_word_cue","c_queue_question","c_queue_jump","lens_read","c_release"}:
             raise ValueError("Stop the active speech queue before changing the scene")
-        if name in {"c_playback","c_queue_prepare","c_queue_sidebar","c_word_cue","c_queue_question"}:
+        if name in {"c_playback","c_queue_prepare","c_queue_sidebar","c_word_cue","c_queue_question","c_queue_jump"}:
             custom=json.loads(args["scenes"]) if name in {"c_queue_prepare","c_queue_sidebar"} else None
-            event="start" if custom is not None else ({"c_queue_question":"question","c_word_cue":"word"}.get(name) or args["event"])
+            event="start" if custom is not None else ({"c_queue_question":"question","c_queue_jump":"jump","c_word_cue":"word"}.get(name) or args["event"])
             queue=json.loads(manifest.read_text()) if manifest.exists() else {}
             playlist=custom if custom is not None else (state.get("scenes",[]) if event=="start" else queue.get("playlist",[]))
             sidebar=args.get("markdown") if event=="start" else queue.get("markdown")
@@ -227,17 +255,36 @@ def run(name,args,inbox,send,*,player_callback=False):
                     raise ValueError("Choose an absolute local Markdown file")
             def publish(status):
                 if not sidebar:return
+                points=[];last=None;active=queue["items"][0]["index"]
+                for i,scene in enumerate(playlist):
+                    boundary=scene_boundary(scene)
+                    if boundary!=last:
+                        points.append(dict(index=i,title=scene.get("title") or f'{scene["function"]} · {scene["start"]}–{scene["end"]}'))
+                        last=boundary
+                    if i==active:selected=points[-1]["index"]
+                card=queue["items"][0]["scene"].get("visual",{})
+                record=inbox/"teaching-points.json";tmp=record.with_suffix(".tmp")
+                tmp.write_text(json.dumps(dict(points=points,selected=selected,visual=card,token=queue["token"])))
+                os.replace(tmp,record)
                 rows=["# 讲解队列",""]
                 for j,entry in enumerate(queue["items"]):
                     cue=entry["scene"]
                     label=status if j==0 else "已预备"
-                    rows+= [f'**{label}** · `{cue["function"].rsplit(":",1)[0]}:{cue["start"]}–{cue["end"]}`',"",cue["speech"],""]
+                    rows+= [f'**{label}** · `{cue["function"].rsplit(":",1)[0]}:{cue["start"]}–{cue["end"]}`',"",cue.get("spoken_text",cue["speech"]),""]
+                    for label,field in (("代码","code"),("数据与字段","data"),("例子","example"),("结果","result")):
+                        value=cue.get("details",{}).get(field)
+                        if value:rows.extend([f"- {label}：{value}"])
+                    if cue.get("members"):rows.append("- 成员："+"、".join(cue["members"]))
+                    rows.append("")
                 fd,tmp=tempfile.mkstemp(dir=out.parent)
                 with os.fdopen(fd,"w") as stream:stream.write("\n".join(rows))
                 os.replace(tmp,out)
             if custom is not None:
                 if not isinstance(custom,list) or not custom:raise ValueError("Expected a nonempty scene list")
                 for item in custom:
+                    if name=="c_queue_sidebar":
+                        from voice_service import spoken_text
+                        item["spoken_text"]=spoken_text(item);item.pop("readings",None)
                     key=resolve(item["function"],state["defs"]);item["function"]=key
                     d=state["defs"][key]
                     if not (key in state["views"] and d["start"]<=item["start"]<=item["end"]<=d["end"] and item["speech"].strip()):
@@ -246,17 +293,36 @@ def run(name,args,inbox,send,*,player_callback=False):
                 return {"content":[{"type":"text","text":json.dumps(values)}]}
             def save_queue():
                 tmp=manifest.with_suffix(".tmp");tmp.write_text(json.dumps(queue));os.replace(tmp,manifest)
+            surface_path=inbox/"source-surface.json"
+            surface={}
+            def cache_marks(boxes):
+                if not surface:surface.update(json.loads(surface_path.read_text()))
+                surface.update(boxes=boxes,revision=uuid.uuid4().hex)
+                tmp=surface_path.with_suffix(".tmp");tmp.write_text(json.dumps(surface));os.replace(tmp,surface_path)
+                for old in inbox.glob("source-cache-*.png"):
+                    if old.name!="source-cache-"+surface["sha256"]+".png":old.unlink(missing_ok=True)
             geometry_ticket=[]
-            def neutral(key):
+            def neutral(key,members=None):
                 view=state["views"][key]
                 image=Path(view["image"]).read_bytes()
-                (inbox/"lesson.png").write_bytes(image)
+                raster=inbox/"lesson.png"
+                if members:
+                    d=state["defs"][key]
+                    render(state,dict(function=key,start=d["start"],end=d["end"],phase="overview",members=members),"",raster)
+                    image=raster.read_bytes()
+                else:raster.write_bytes(image)
                 definition=state["defs"][key]
                 geometry=dict(bounds=[],ticket=uuid.uuid4().hex,expires=time.time()+12,
                               target=[state["project"],definition["file"],definition["start"],definition["end"]],
                               reference=view["image"],sha256=hashlib.sha256(image).hexdigest())
                 if "screenOrigin" in view:geometry["origin"]=view["screenOrigin"]
                 geometry_ticket[:]=[geometry["ticket"]]
+                if sidebar:
+                    cache=inbox/("source-cache-"+geometry["sha256"]+".png")
+                    if not cache.exists():
+                        tmp=cache.with_suffix(".tmp");tmp.write_bytes(image);os.replace(tmp,cache)
+                    surface.clear();surface.update(geometry)
+                    return "source prepared"
                 ack=send("lesson_image",{"geometry":json.dumps(geometry)})
                 return ack["content"][0]["text"]
             def source_box(item,symbol):
@@ -272,6 +338,7 @@ def run(name,args,inbox,send,*,player_callback=False):
                     width=len(symbol)*view["advance"]
                 _,_,w,h,z=json.loads((inbox/"placement.json").read_text())
                 return [(left-w/2)*z+w/2,(top-h/2)*z+h/2,width*z,height*z]
+            if event=="stop" and not queue:return response(stopped=True)
             if event!="start" and not queue:
                 raise ValueError("No prepared queue")
             if event not in {"start","stop"} and (not args["token"] or args["token"]!=queue.get("token")):
@@ -281,13 +348,11 @@ def run(name,args,inbox,send,*,player_callback=False):
                 if int(args["ordinal"])!=queue.get("word",0)+1:raise ValueError("Out-of-order word event")
                 item=queue["items"][0]["scene"]
                 file=state["defs"][item["function"]]["file"]
-                verify_editor(state["project"],file,state["sources"][file])
+                if (Path(state["project"])/file).read_text(encoding="utf-8-sig")!=state["sources"][file]:raise ValueError("Source changed")
                 if not re.fullmatch(r"[A-Za-z_]\w*",args["symbol"]):raise ValueError("Expected source identifier")
                 box=source_box(item,args["symbol"])
                 boxes=queue["boxes"]+[box] if box not in queue["boxes"] else queue["boxes"]
-                ack=send("annotate",{"boxes":json.dumps(boxes)})
-                if ack.get("isError") or ack["content"][0]["text"]!=f"已标注 {len(boxes)} 处":
-                    raise ValueError("Word annotation not acknowledged")
+                cache_marks(boxes)
                 queue.update(word=int(args["ordinal"]),boxes=boxes);save_queue()
                 return response(index=queue["items"][0]["index"],word=queue["word"],marks=len(boxes))
             if event in {"question","resume"} and not sidebar:
@@ -307,29 +372,47 @@ def run(name,args,inbox,send,*,player_callback=False):
                     raise ValueError("Only the local player may finish this cue")
                 if event=="ended" and (queue["phase"]!="active" or not playback.exists() or playback.read_text()!=args["token"]):
                     raise ValueError("Playback was not released")
-                if event not in {"start","stop","ended","resume","question","skip"}:raise ValueError("Unknown queue event")
+                if event not in {"start","stop","ended","resume","question","jump","skip","skip_block","skip_page","previous"}:raise ValueError("Unknown queue event")
                 cursor=0 if event=="start" else queue["items"][0]["index"]+1
+                hold_after_skip=event in {"skip_block","skip_page","previous"} and queue["phase"]=="question"
+                if event=="previous":
+                    cursor=previous_block(queue)
+                    if cursor is None:return response(boundary="first_block",token=queue["token"])
+                elif event in {"skip_block","skip_page"}:
+                    def boundary(scene):
+                        page=(scene["function"],scene.get("page",scene["function"]))
+                        if event=="skip_page":return page
+                        return page+(scene.get("block",(scene["start"],scene["end"])),)
+                    current=boundary(playlist[cursor-1])
+                    while cursor<len(playlist) and boundary(playlist[cursor])==current:cursor+=1
+                if event=="jump":
+                    cursor=int(args["index"])
+                    if not 0<=cursor<len(playlist):raise ValueError("Unknown block")
+                    while cursor and scene_boundary(playlist[cursor-1])==scene_boundary(playlist[cursor]):cursor-=1
                 if event=="resume":cursor-=1
                 if event=="question":
                     cursor=int(args["index"])
                     if not 0<=cursor<=queue["items"][0]["index"]:raise ValueError("Question must refer to an existing or earlier scene")
                 permit.unlink(missing_ok=True);playback.unlink(missing_ok=True)
-                if event=="question" and cursor==queue["items"][0]["index"] and queue["phase"]=="active":
+                if event=="question" and cursor==queue["items"][0]["index"] and queue["phase"] in {"ready","active","question"}:
                     queue.update(phase="question",token=uuid.uuid4().hex)
                     save_queue();publish("追问中 · 保留原句")
                     return response(index=cursor,ready=len(queue["items"]),token=queue["token"],paused=True)
                 key=queue["items"][0]["scene"]["function"] if queue and queue["phase"]=="active" else None
                 if event=="start" and not key:key=state["main"]
-                cleared=neutral(key) if key else None
+                cleared=neutral(key) if key and not (sidebar and event=="ended" and cursor>=len(playlist)) else None
+                if sidebar and event!="stop" and cursor>=len(playlist):
+                    queue.update(phase="finished",token=uuid.uuid4().hex)
+                    save_queue();publish("已结束")
+                    return response(finished=True,clear_receipt=cleared)
                 if event=="start" or event=="stop" or cursor>=len(playlist):
                     shutil.rmtree(queue_dir,ignore_errors=True)
                     if sidebar and (event=="stop" or cursor>=len(playlist)):
-                        send("annotate",{"boxes":"[]"})
+                        if event=="stop":cache_marks([])
                         publish("已停止" if event=="stop" else "已结束")
                     if event=="stop":return response(stopped=True,clear_receipt=cleared)
                     if cursor>=len(playlist):return response(finished=True,clear_receipt=cleared)
                 queue_dir.mkdir(exist_ok=True)
-                manifest.unlink(missing_ok=True)
                 items=[]
                 for i in range(cursor,min(cursor+4,len(playlist))):
                     item=playlist[i]
@@ -345,24 +428,25 @@ def run(name,args,inbox,send,*,player_callback=False):
                     publish("已预备")
                     item=items[0]["scene"];key=item["function"];view=state["views"][key]
                     file=state["defs"][key]["file"]
-                    verify_editor(state["project"],file,state["sources"][file],background=True)
-                    neutral(key)
+                    # Source-sidebar mode presents a bound local view, independently of the user's front app.
+                    target=(Path(state["project"])/file).resolve(strict=True)
+                    if target.read_text(encoding="utf-8-sig",errors="replace")!=state["sources"][file]:
+                        raise ValueError("Bound source has changed")
+                    neutral(key,item.get("members"))
                     queue["drawing_ticket"]=geometry_ticket[0]
                     box=source_box(item,item.get("symbol"))
-                    receipt=send("annotate",{"boxes":json.dumps([box])})
-                    if receipt.get("isError") or receipt["content"][0]["text"]!="已标注 1 处":
-                        publish("标注未确认")
-                        raise ValueError("Native ink was not acknowledged")
-                    if event=="question":
+                    surface["target"]=[state["project"],file,item["start"],item["end"]]
+                    cache_marks([box])
+                    if event=="question" or hold_after_skip:
                         queue.update(phase="question",word=0,boxes=[box]);save_queue()
-                        publish("追问中 · 保留原句")
+                        publish("已暂停" if hold_after_skip else "追问中 · 保留原句")
                         return response(index=cursor,ready=len(items),token=queue["token"],paused=True,ink=True)
                     queue.update(phase="active",word=0,boxes=[box]);save_queue()
-                    playback.write_text(queue["token"]);publish("当前 · 原生标注已提交")
+                    playback.write_text(queue["token"]);publish("当前 · 后台已处理")
                     following=cursor+len(items)
                     if following<len(playlist):
                         render(state,playlist[following],"",queue_dir/f"{following}.png")
-                    return response(ready=len(items),index=cursor,token=queue["token"],speech=item["speech"],ink=True,visibility_verified=False,audio_verified=False)
+                    return response(ready=len(items),index=cursor,token=queue["token"],speech=item["speech"],ink=True,surface="cached",visibility_verified=False,audio_verified=False)
                 return response(ready=len(items),index=cursor,token=queue["token"],clear_receipt=cleared)
         elif name not in {"lens_read","c_release"}:
             shutil.rmtree(queue_dir,ignore_errors=True)

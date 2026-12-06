@@ -32,7 +32,7 @@ schemas = {
 
 schemas["c_source_walk"] = ("Teach from verified repository source. Pass an empty function to start at main, then the returned next qualified function on each handoff. Returns the actual body, direct calls, and separate native presentation status.", {"project":docent.TEXT,"function":docent.TEXT})
 schemas["c_voice_lesson"] = ("Prepare the four-cue source sidebar and start the independent local narrator. Control follow-ups through c_voice(question/resume). Returns player state, never advance based on chat text.", {"scenes":docent.TEXT,"markdown":docent.TEXT})
-schemas["c_voice"] = ("Control the independent offline Chinese narrator on the existing source sidebar queue. question pauses and can reference an earlier zero-based index; resume replays it. Empty index means current.", {"action":{"type":"string","enum":["start","question","resume","skip","stop","cancel","status"]},"index":docent.TEXT})
+schemas["c_voice"] = ("讲前一条 / 上一条 / 再讲上一条: use speak_previous to rewind and speak immediately, including from pause. Control the independent offline Chinese narrator on the existing source sidebar queue. question pauses and can reference an earlier zero-based index; resume replays it. Empty index means current.", {"action":{"type":"string","enum":["start","question","resume","skip","skip_block","skip_page","previous","jump","speak_previous","讲前一条","上一条","再讲上一条","stop","cancel","mute","unmute","status"]},"index":docent.TEXT})
 schemas.update(docent.TOOLS)
 
 def call(name, args):
@@ -105,6 +105,8 @@ def deliver(name,values):
     running = subprocess.run(["/usr/bin/pgrep","-f","^" + __import__("re").escape(str(app / "Contents/MacOS/Lens")) + "$"],stdout=subprocess.DEVNULL).returncode == 0
     if name=="lens_status" and not running:
         return {"content":[{"type":"text","text":json.dumps(dict(renderer_running=False,permission=None,capture_sequence=0,model_subscription=False))}]}
+    if not running and (name.startswith("lesson_") or name=="confirm_ink"):
+        return {"content":[{"type":"text","text":"Renderer is not running"}],"isError":True}
     if name in ("hide","close") and not running:
         return {"content":[{"type":"text","text":"镜片未运行"}]}
     if not running:
