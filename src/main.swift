@@ -1,4 +1,5 @@
 import Cocoa
+import CryptoKit
 import ScreenCaptureKit
 
 let app = NSApplication.shared
@@ -202,16 +203,135 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         if !panel.isVisible{panel.orderFrontRegardless()}
         glass.layoutSubtreeIfNeeded();panel.displayIfNeeded();status="three definitions visible"
     }
+    var presentationTicket=""
+    var presentedImage:NSImage?
+    var presentedRect=CGRect.zero
+    var presentationExpiry=Date.distantPast
+    var referenceCrop:CIImage?
+    var annotatedCrop:CIImage?
+    var frameSequence=0
+    var sceneTarget:[Any]=[]
+    var liveReadTicket=""
+    var liveReadAt=Date.distantPast
+    func originZero(_ image:CIImage)->CIImage{
+        image.transformed(by:CGAffineTransform(translationX:-image.extent.minX,y:-image.extent.minY))
+    }
+    func rgba(_ image:CIImage)->[UInt8] {
+        let r=image.extent.integral,w=Int(r.width),h=Int(r.height)
+        var bytes=[UInt8](repeating:0,count:w*h*4)
+        optics.context.render(image,toBitmap:&bytes,rowBytes:w*4,bounds:r,format:.RGBA8,colorSpace:CGColorSpace(name:CGColorSpace.sRGB))
+        return bytes
+    }
+    var lastNativeFrame:CIImage?
+    var lastNativeRect=CGRect.zero
+    var nativeFrameAt=Date.distantPast
+    var nativeFrameSequence=0
+    var liveTeaching=false
+    func sendFrame(_ text:String,to path:String){
+        guard path.hasPrefix("/tmp/docent-frame-"),path.hasSuffix("/read.sock") else{return}
+        var address=sockaddr_un()
+        guard path.utf8.count<MemoryLayout.size(ofValue:address.sun_path) else{return}
+        address.sun_family=sa_family_t(AF_UNIX)
+        let length=socklen_t(MemoryLayout<sockaddr_un>.size)
+        address.sun_len=UInt8(length)
+        withUnsafeMutableBytes(of:&address.sun_path){buffer in
+            buffer.copyBytes(from:path.utf8)
+        }
+        let fd=socket(AF_UNIX,SOCK_STREAM,0)
+        guard fd>=0 else{return};defer{close(fd)}
+        var one:Int32=1
+        setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,socklen_t(MemoryLayout.size(ofValue:one)))
+        var timeout=timeval(tv_sec:3,tv_usec:0)
+        setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout)))
+        let connected=withUnsafePointer(to:&address){ptr in ptr.withMemoryRebound(to:sockaddr.self,capacity:1){Darwin.connect(fd,$0,length)}}
+        guard connected==0 else{return}
+        Data(text.utf8).withUnsafeBytes{buffer in
+            var offset=0
+            while offset<buffer.count,let start=buffer.baseAddress {
+                let n=Darwin.write(fd,start.advanced(by:offset),buffer.count-offset)
+                if n<=0{return};offset+=n
+            }
+        }
+    }
+    func readLens(_ token:String,verifyOnly:Bool) async ->String{
+        guard onDesktopTwo(),panel.isVisible,panel.isOnActiveSpace,panel.occlusionState.contains(.visible),
+              panel.screen != nil,let view=panel.contentView else{return "Lens not visible on Desktop Two"}
+        guard let screen=panel.screen else{return "Missing lens display"}
+        let frame=panel.frame
+        var matched=false,sourceKind="static",reason="No fresh capture",captureTime:Double=0
+        if !CGPreflightScreenCaptureAccess(){reason="Screen Recording permission not granted to the renderer"}
+        else if !token.isEmpty && (token != presentationTicket || !visiblePresentation()){reason="Presentation changed or expired"}
+        else if let live=lastNativeFrame,lastNativeRect.equalTo(frame),Date().timeIntervalSince(nativeFrameAt)<0.75 {
+                captureTime=nativeFrameAt.timeIntervalSince1970
+                guard frame.equalTo(panel.frame),onDesktopTwo() else{return "Lens moved during capture"}
+                if let ref=referenceCrop,let annotated=annotatedCrop,!token.isEmpty,token==presentationTicket,visiblePresentation() {
+                    let original=originZero(ref),overlay=originZero(annotated)
+                    guard live.extent.size==original.extent.size else{return "Capture scale changed"}
+                    let a=rgba(original),b=rgba(live)
+                    // Fail closed if a single pixel differs materially, including a changed editor line.
+                    if zip(a,b).allSatisfy({abs(Int($0.0)-Int($0.1))<=3}) {
+                        var composed=rgba(overlay)
+                        for i in composed.indices {composed[i]=UInt8(clamping:Int(b[i])+Int(composed[i])-Int(a[i]))}
+                        let size=live.extent.size
+                        let combined=CIImage(bitmapData:Data(composed),bytesPerRow:Int(size.width)*4,size:size,format:.RGBA8,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!)
+                        showScene(combined,frame:frame);panel.displayIfNeeded();CATransaction.flush()
+                        presentedImage=img.image
+                        matched=visiblePresentation();sourceKind="live";reason=matched ? "" : "Lens obscured"
+                    }else{reason="Live lens pixels differ from the bound editor capture"}
+                }else if frozen==nil && comparison==nil && token.isEmpty {
+                    if let cg=optics.render(live,outer:live.extent,band:band*screen.backingScaleFactor,zoom:zoom){
+                        img.image=NSImage(cgImage:cg,size:frame.size);panel.displayIfNeeded();sourceKind="live";reason=""
+                    }
+                }else{reason="Displayed lens is a static or unbound view"}
+        }else{reason="No recent frame delivered by the existing renderer; no capture was requested"}
+        if verifyOnly {
+            let ok=matched && token==liveReadTicket && Date().timeIntervalSince(liveReadAt)<3
+            liveReadTicket="";presentationTicket=""
+            return ok ? "visible "+token : "No fresh matching live frame"
+        }
+        guard let rep=view.bitmapImageRepForCachingDisplay(in:view.bounds) else{return "Missing render surface"}
+        view.cacheDisplay(in:view.bounds,to:rep)
+        let inset=band*screen.backingScaleFactor
+        guard let cg=rep.cgImage,let inner=cg.cropping(to:CGRect(x:inset,y:inset,width:CGFloat(cg.width)-2*inset,height:CGFloat(cg.height)-2*inset)),
+              let png=NSBitmapImageRep(cgImage:inner).representation(using:.png,properties:[:]) else{return "Empty render surface"}
+        frameSequence+=1
+        if matched{liveReadTicket=token;liveReadAt=Date()}
+        let meta:[String:Any]=["ticket":token,"sequence":frameSequence,"capture_sequence":nativeFrameSequence,"source":sourceKind,"matched":matched,"reason":reason,"permission":CGPreflightScreenCaptureAccess(),"captured_at":captureTime,"read_at":Date().timeIntervalSince1970,"target":sceneTarget,"image":png.base64EncodedString(),"surface":"clear lens interior including visible annotations"]
+        guard let data=try? JSONSerialization.data(withJSONObject:meta) else{return "Frame serialization failed"}
+        return String(decoding:data,as:UTF8.self)
+    }
+    func visiblePresentation()->Bool {
+        guard onDesktopTwo(),panel.isVisible,panel.isOnActiveSpace,panel.occlusionState.contains(.visible),
+              !img.isHidden,img.window===panel,Date()<presentationExpiry,
+              let expected=presentedImage,img.image===expected,panel.frame.equalTo(presentedRect),
+              let windows=CGWindowListCopyWindowInfo(.optionOnScreenOnly,kCGNullWindowID) as? [[String:Any]],
+              let primary=NSScreen.screens.first else{return false}
+        let area=CGRect(x:panel.frame.minX+band,y:primary.frame.maxY-panel.frame.maxY+band,
+                        width:panel.frame.width-2*band,height:panel.frame.height-2*band)
+        for window in windows {
+            if window[kCGWindowNumber as String] as? Int==panel.windowNumber{return true}
+            if window[kCGWindowOwnerPID as String] as? Int32==ProcessInfo.processInfo.processIdentifier {continue}
+            if let rect=window[kCGWindowBounds as String] as? NSDictionary,
+               let frame=CGRect(dictionaryRepresentation:rect),frame.intersects(area),
+               (window[kCGWindowAlpha as String] as? Double ?? 1)>0.02{return false}
+        }
+        return false
+    }
     func commitScene(_ options:String,reply:URL){
         func finish(_ text:String){try? Data(text.utf8).write(to:reply,options:.atomic);lessonBusy=false}
-        guard let d=options.data(using:.utf8),let geometry=try? JSONSerialization.jsonObject(with:d) as? [String:[CGFloat]],
-              let bounds=geometry["bounds"],let data=try? Data(contentsOf:inbox.appendingPathComponent("lesson.png")),
+        guard let d=options.data(using:.utf8),let geometry=try? JSONSerialization.jsonObject(with:d) as? [String:Any],
+              let ticket=geometry["ticket"] as? String,ticket.count==32,
+              let expires=geometry["expires"] as? Double,expires>Date().timeIntervalSince1970,
+              onDesktopTwo(),let bounds=geometry["bounds"] as? [CGFloat],let data=try? Data(contentsOf:inbox.appendingPathComponent("lesson.png")),
+              SHA256.hash(data:data).map({String(format:"%02x",$0)}).joined()==geometry["sha256"] as? String,
               let source=CIImage(data:data) else{finish("Invalid teaching frame");return}
+        liveTeaching = liveTeaching || (frozen==nil && nativeFrameSequence>0 && Date().timeIntervalSince(nativeFrameAt)<0.75)
         clearComparison()
+        lastNativeFrame=nil;nativeFrameAt = .distantPast
         let baseURL=inbox.appendingPathComponent("teaching-origin.json")
         let saved=(try? Data(contentsOf:baseURL)).flatMap{try? JSONDecoder().decode(CGPoint.self,from:$0)}
         var origin=overviewOrigin ?? saved ?? panel.frame.origin
-        if let loc=geometry["origin"],loc.count==2,let main=NSScreen.screens.first {
+        if let loc=geometry["origin"] as? [CGFloat],loc.count==2,let main=NSScreen.screens.first {
             origin=CGPoint(x:loc[0],y:main.frame.maxY-loc[1]-914)
         }
         overviewOrigin=origin
@@ -239,14 +359,22 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         }
         if !panel.isVisible{panel.orderFrontRegardless()}
         func complete(){
-            zoom=targetZoom;display(target);panel.displayIfNeeded()
+            img.image=nil;zoom=targetZoom;display(target);panel.displayIfNeeded();CATransaction.flush()
             let density=source.extent.width/914
             let crop=target.offsetBy(dx:-base.minX,dy:-base.minY).applying(CGAffineTransform(scaleX:density,y:density))
             if let raw=optics.context.pngRepresentation(of:source.clampedToExtent().cropped(to:crop),format:.RGBA8,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!) {
                 try? PropertyListEncoder().encode(SavedScene(frame:target,raw:raw,zoom:zoom)).write(to:inbox.appendingPathComponent(lessonSnapshot),options:.atomic)
             }
             try? JSONEncoder().encode([target.minX,target.minY,target.width,target.height,zoom]).write(to:inbox.appendingPathComponent("placement.json"),options:.atomic)
-            finish("讲解画面已提交")
+            annotatedCrop=source.clampedToExtent().cropped(to:crop)
+            referenceCrop=(geometry["reference"] as? String).flatMap{CIImage(contentsOf:URL(fileURLWithPath:$0))}?.clampedToExtent().cropped(to:crop)
+            sceneTarget=geometry["target"] as? [Any] ?? []
+            liveReadTicket=""
+            presentationTicket=ticket;presentedRect=target;presentedImage=img.image
+            presentationExpiry=Date(timeIntervalSince1970:expires)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.06){[self] in
+                finish(visiblePresentation() ? "presented "+ticket : "Not visible")
+            }
         }
         if start.equalTo(target){complete();return}
         lessonTimer=Timer.scheduledTimer(withTimeInterval:1/60,repeats:true){timer in MainActor.assumeIsolated{
@@ -365,11 +493,28 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     func receive(){
         for w in strips {(w.contentView as? DragStrip)?.updatePin()}
         guard !lessonBusy else{return}
+        if !presentationTicket.isEmpty && !visiblePresentation(){presentationTicket="";liveReadTicket=""}
         let fm=FileManager.default
         guard let files=try? fm.contentsOfDirectory(at:inbox,includingPropertiesForKeys:nil) else{return}
         for file in files.filter({$0.pathExtension=="request"}).sorted(by:{$0.path<$1.path}) {
             guard let data=try? Data(contentsOf:file),let args=try? JSONDecoder().decode([String].self,from:data) else{continue}
 
+            if (args.first=="lesson_verify" && args.count==2) || (args.first=="lesson_read" && args.count==3){
+                try? fm.removeItem(at:file);lessonBusy=true
+                Task { @MainActor in
+                    let reply=await readLens(args[1],verifyOnly:args[0]=="lesson_verify")
+                    if args[0]=="lesson_read"{sendFrame(reply,to:args[2])}
+                    else{try? Data(reply.utf8).write(to:file.deletingPathExtension().appendingPathExtension("reply"),options:.atomic)}
+                    lessonBusy=false
+                }
+                return
+            }
+            if args.first=="lens_status" {
+                let meta:[String:Any]=["permission":CGPreflightScreenCaptureAccess(),"active_desktop_two":onDesktopTwo(),"periodic_capture_active":frozen==nil || liveTeaching,"capture_sequence":nativeFrameSequence,"last_frame_unix":nativeFrameSequence>0 ? nativeFrameAt.timeIntervalSince1970 : 0,"display_source":frozen==nil ? "live-mode" : "bound","scstream_active":false,"model_subscription":false]
+                if let bytes=try? JSONSerialization.data(withJSONObject:meta){try? bytes.write(to:file.deletingPathExtension().appendingPathExtension("reply"),options:.atomic)}
+                try? fm.removeItem(at:file);continue
+            }
+            if args.first != "probe"{presentationTicket=""}
             if args.first=="lesson_image",args.count==2 {
                 try? fm.removeItem(at:file)
                 commitScene(args[1],reply:file.deletingPathExtension().appendingPathExtension("reply"))
@@ -392,7 +537,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
         }
     }
     @objc func changed(){revision += 1;rememberPlacement();status=String(format:"%.2f×",zoom)}
-    @objc func command(_ n:Notification){guard let a=n.userInfo?["args"] as? [String],let op=a.first else{return}
+    @objc func command(_ n:Notification){presentationTicket="";guard let a=n.userInfo?["args"] as? [String],let op=a.first else{return}
         switch op {
         case "lesson_neighbors":if a.count==2 {showNeighbors(a[1])}
         case "annotate":
@@ -405,6 +550,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             for w in [panel]+strips+picks {w.collectionBehavior=behavior}
             status="mode="+a[1]+" flags="+String(panel.collectionBehavior.rawValue)+" components="+String(([panel]+strips+picks).filter{$0.collectionBehavior==behavior}.count)
         case "snapshot":
+            liveTeaching=false
             img.imageScaling = .scaleNone
             ink.boxes=[]
             let path=inbox.appendingPathComponent("snapshot.png")
@@ -457,7 +603,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
 
     func refresh() async {
         if lessonBusy || comparison != nil{return}
-        if let source=frozen {
+        if let source=frozen,!liveTeaching {
             if panel.frame != frozenFrame {frozen=nil;img.image=nil;ink.boxes=[]}
             else {
                 currentZoom += (zoom-currentZoom)*0.26
@@ -479,12 +625,15 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             guard let filter else{return}
             let config=SCStreamConfiguration()
             let density=screen.backingScaleFactor
-            config.width=Int(screen.frame.width*density)
-            config.height=Int(screen.frame.height*density)
-            config.showsCursor=false
+            let rect=panel.frame,version=revision
+            guard screen.frame.contains(rect) else{img.image=nil;return}
+            config.sourceRect=CGRect(x:rect.minX-screen.frame.minX,y:screen.frame.maxY-rect.maxY,width:rect.width,height:rect.height)
+            config.width=Int(rect.width*density);config.height=Int(rect.height*density);config.showsCursor=false
             let cg=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
-            guard panel.screen==screen,panel.isVisible else{return}
-            let outer=panel.frame.offsetBy(dx:-screen.frame.minX,dy:-screen.frame.minY).applying(CGAffineTransform(scaleX:density,y:density))
+            guard revision==version,!lessonBusy,panel.screen==screen,panel.isVisible,panel.frame.equalTo(rect) else{return}
+            lastNativeFrame=CIImage(cgImage:cg);lastNativeRect=rect;nativeFrameAt=Date();nativeFrameSequence+=1
+            if liveTeaching{return}
+            let outer=CGRect(origin:.zero,size:CGSize(width:cg.width,height:cg.height))
             currentZoom += (zoom-currentZoom)*0.26
             if abs(zoom-currentZoom)<0.001 {currentZoom=zoom}
             if let pixels=optics.render(CIImage(cgImage:cg),outer:outer,band:band*density,zoom:currentZoom){

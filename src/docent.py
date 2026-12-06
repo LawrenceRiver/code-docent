@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from urllib.parse import unquote, urlsplit
 import tempfile
 import time
 from xml.sax.saxutils import escape
@@ -20,7 +21,9 @@ TOOLS = {
     "c_plan": ("Install project-specific narration, leaving the overview visible. JSON array of scenes {phase, function, start, end, speech, symbol?}. Phases in order: overview, block(s), recap, definition(s). Lines are absolute and inclusive. Use file:function for ambiguous names. Describe business outcomes and distinguish typedefs, enum values, project functions and library calls.", {"scenes": TEXT}),
     "c_neighbors": ("Show three real C definitions simultaneously without advancing. Supply names as a JSON array of three names, one anchor name, or [] for the current function. Adjacent definitions use file order (main file first, remaining paths sorted), then declaration line. Edges backfill. Return via c_view(context).", {"names":TEXT}),
     "c_view": ("Only for an explicit detail request: focus zooms into this scene; context restores the full-function view at the same lesson index.",{"mode":{"type":"string","enum":["focus","context"]}}),
-    "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Wait for the renderer before speaking the returned speech. Never advance automatically.", {"action": TEXT}),
+    "lens_read": ("Read only the currently displayed lens interior as an MCP image. Pass the fresh scene ticket for live verification before speaking, or an empty ticket to inspect the visible lens without speech. Inspect image and metadata before c_release.", {"ticket":TEXT}),
+    "c_release": ("Only immediately before speech: consume the one-use ticket after verifying the foreground editor document and actual rendered scene again. Speak only the returned speech. A failure or expired ticket requires presenting the scene again.",{"ticket":TEXT}),
+    "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Do not speak. Inspect lens_read, then call c_release immediately before speech. Never advance automatically.", {"action": TEXT}),
     "c_aside": ("Answer a follow-up, example or format question on the same scene. Provide speech and a short handwritten note for the reserved blank margin. No cursor advancement.", {"speech": TEXT, "note": TEXT}),
 }
 
@@ -169,12 +172,62 @@ def render(state,scene,note,target):
     renderer=shutil.which("rsvg-convert") or "/opt/homebrew/bin/rsvg-convert"
     subprocess.run([renderer,"-o",str(target)],input="".join(svg).encode(),check=True)
 
+def verify_editor(project,file,expected_source):
+    root=Path(project).resolve(strict=True)
+    target=(root/file).resolve(strict=True)
+    if not target.is_relative_to(root) or target.read_text(encoding="utf-8-sig",errors="replace")!=expected_source:
+        raise ValueError("Source changed or project mismatch; reopen and rebind")
+    script = """
+tell application "System Events"
+    set editor to first application process whose frontmost is true
+    if bundle identifier of editor is not "com.microsoft.VSCode" then return ""
+    return value of attribute "AXDocument" of front window of editor
+end tell"""
+    raw=subprocess.run(["/usr/bin/osascript","-e",script],capture_output=True,text=True,check=True,timeout=2).stdout.strip()
+    url=urlsplit(raw)
+    if url.scheme!="file" or url.netloc not in ("","localhost") or Path(unquote(url.path)).resolve()!=target:
+        raise ValueError("Foreground editor does not show the requested project file")
+
+def check_receipt(reply,ticket,phase,deadline):
+    expected=phase+" "+ticket
+    if time.time()>deadline or reply.get("isError") or reply.get("content",[{}])[0].get("text")!=expected:
+        raise ValueError("Visual verification failed or expired; present the scene again")
+
 def run(name,args,inbox,send):
     inbox.mkdir(parents=True,exist_ok=True)
     path=inbox/"code-docent-session.json"
     with (inbox/"code-docent.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         state=json.loads(path.read_text()) if path.exists() else {}
+        permit=inbox/"pending-speech.json"
+        pending=json.loads(permit.read_text()) if permit.exists() else {}
+        if name=="lens_read":
+            token=args["ticket"]
+            if token and (token!=pending.get("ticket") or pending["generation"]!=state.get("generation") or time.time()>pending["deadline"]):
+                raise ValueError("Stale frame ticket")
+            if token:verify_editor(state["project"],pending["file"],state["sources"][pending["file"]])
+            response=send("lesson_read",{"ticket":token})
+            frame=json.loads(response["content"][0]["text"])
+            pixels=frame.pop("image")
+            if token and frame.get("matched") and frame.get("ticket")==token and frame["source"]=="live":
+                pending["read_at"]=time.time()
+                temp=permit.with_suffix(".tmp");temp.write_text(json.dumps(pending));os.replace(temp,permit)
+            elif token:
+                permit.unlink(missing_ok=True)
+            return {"content":[{"type":"text","text":json.dumps(frame,ensure_ascii=False)},{"type":"image","mimeType":"image/png","data":pixels}]}
+        permit.unlink(missing_ok=True)
+        if name=="c_release":
+            token=args["ticket"]
+            if not pending or token!=pending["ticket"] or pending["generation"]!=state.get("generation") or time.time()>pending["deadline"]:
+                raise ValueError("No fresh matching presentation; no speech released")
+            if "read_at" not in pending or not 0<=time.time()-pending["read_at"]<=3:raise ValueError("Fresh verified lens image required")
+            file=pending["file"]
+            verify_editor(state["project"],file,state["sources"][file])
+            receipt=send("lesson_verify",{"ticket":token})
+            check_receipt(receipt,token,"visible",pending["deadline"])
+            verify_editor(state["project"],file,state["sources"][file])
+            check_receipt(receipt,token,"visible",pending["deadline"])
+            return {"content":[{"type":"text","text":json.dumps({"speech":pending["speech"],"file":file,"lines":pending["lines"],"released":True},ensure_ascii=False)}]}
         evidence=None
         old_generation=state.get("generation","")
         mode="synchronous"
@@ -257,9 +310,14 @@ def run(name,args,inbox,send):
         geometry={"bounds":scene_bounds(state,scene,note) if state.get("focus") else []}
         view=state["views"][scene["function"]]
         if "screenOrigin" in view:geometry["origin"]=view["screenOrigin"]
+        file=state["defs"][scene["function"]]["file"]
+        verify_editor(state["project"],file,state["sources"][file])
+        ticket=uuid.uuid4().hex
+        deadline=time.time()+12
+        geometry.update(ticket=ticket,sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
+                        target=[state["project"],file,scene["start"],scene["end"]],expires=time.time()+12,reference=view["image"])
         ack=send("lesson_image",{"geometry":json.dumps(geometry)})
-        if ack.get("isError") or ack["content"][0]["text"]!="讲解画面已提交":
-            raise RuntimeError("Renderer did not acknowledge the lesson")
+        check_receipt(ack,ticket,"presented",deadline)
         state["generation"]=uuid.uuid4().hex
         temp=path.with_suffix(".tmp")
         temp.write_text(json.dumps(state,ensure_ascii=False));os.replace(temp,path)
@@ -270,7 +328,9 @@ def run(name,args,inbox,send):
             file.unlink(missing_ok=True)
         if state["index"]+1<len(state["scenes"]):
             subprocess.Popen([sys.executable,"-B",__file__,"prepare",str(path),state["generation"]],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
-        reply=dict(preparation=mode,generation=state["generation"],index=state["index"],phase=scene["phase"],function=scene["function"],lines=[scene["start"],scene["end"]],speech=speech,note=note,visual="committed")
+        pending=dict(ticket=ticket,generation=state["generation"],deadline=deadline,file=file,lines=[scene["start"],scene["end"]],speech=speech)
+        temp=permit.with_suffix(".tmp");temp.write_text(json.dumps(pending));os.replace(temp,permit)
+        reply=dict(ticket=ticket,preparation=mode,generation=state["generation"],index=state["index"],phase=scene["phase"],function=scene["function"],lines=[scene["start"],scene["end"]],visual="presented")
         if evidence: reply["evidence"]=evidence
         return {"content":[{"type":"text","text":json.dumps(reply,ensure_ascii=False)}]}
 

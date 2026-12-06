@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import socket
+import tempfile
 import time
 import uuid
 import docent
@@ -11,6 +13,7 @@ app = Path(__file__).resolve().parents[2]
 inbox = Path.home() / "Library/Application Support/TeachingLens"
 number = {"type": "number"}
 schemas = {
+    "lens_status": ("Read renderer permission, capture mode and existing frame-arrival counters. Never requests pixels or starts a capture.", {}),
     "space_mode": ("Switch the existing lens in place: 仅当前桌面 = current, 跟随所有桌面 = all.", {"mode":{"type":"string","enum":["current","all"]}}),
     "circle_functions": ("For Code Docent C lessons, first show the entire main function with empty annotations and wait. Subsequently annotate only the individual project-defined function currently being discussed, in sync with speech; skip standard-library calls. Keep only calls whose function has a definition inside the project. Provide project and calling source paths, plus JSON sites [{name,box}].", {k:{"type":"string"} for k in ("project","source","sites")}),
     "annotate": ("Replace capsule outlines on the displayed lens. Supply a JSON string of [x,y,width,height] boxes in points relative to the lens top left, or [] to clear.", {"boxes":{"type":"string"}}),
@@ -28,6 +31,8 @@ schemas = {
 schemas.update(docent.TOOLS)
 
 def call(name, args):
+    if name=="lesson_read":return deliver(name,[args["ticket"]])
+    if name=="lesson_verify":return deliver(name,[args["ticket"]])
     if name=="lesson_neighbors":return deliver(name,[args["panes"]])
     if name=="lesson_image":
         return deliver(name,[args["geometry"]])
@@ -83,6 +88,8 @@ def call(name, args):
 
 def deliver(name,values):
     running = subprocess.run(["/usr/bin/pgrep","-f","^" + __import__("re").escape(str(app / "Contents/MacOS/Lens")) + "$"],stdout=subprocess.DEVNULL).returncode == 0
+    if name=="lens_status" and not running:
+        return {"content":[{"type":"text","text":json.dumps(dict(renderer_running=False,permission=None,capture_sequence=0,model_subscription=False))}]}
     if name in ("hide","close") and not running:
         return {"content":[{"type":"text","text":"镜片未运行"}]}
     if not running:
@@ -91,6 +98,19 @@ def deliver(name,values):
     stem = inbox / f"{time.time_ns()}-{uuid.uuid4()}"
     tmp, req, reply = (stem.with_suffix(s) for s in (".tmp",".request",".reply"))
     try:
+        if name=="lesson_read":
+            # Return private pixels over a local stream. No image bytes enter the filesystem inbox.
+            with tempfile.TemporaryDirectory(dir="/tmp",prefix="docent-frame-") as directory, socket.socket(socket.AF_UNIX) as listener:
+                address=str(Path(directory)/"read.sock")
+                listener.bind(address);listener.listen(1);listener.settimeout(8)
+                tmp.write_text(json.dumps([name,*values,address]))
+                os.replace(tmp,req)
+                conn,_=listener.accept()
+                with conn:
+                    conn.settimeout(8)
+                    with conn.makefile("rb") as stream: response=stream.read(32*1024*1024+1)
+                if len(response)>32*1024*1024:raise ValueError("Lens frame too large")
+                return {"content":[{"type":"text","text":response.decode()}]}
         tmp.write_text(json.dumps([name,*values]))
         os.replace(tmp,req)
         for _ in range(250):

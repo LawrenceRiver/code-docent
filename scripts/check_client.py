@@ -42,17 +42,31 @@ if __name__=="__main__":
         base=root/"session"
         server=root/"lens_mcp.py"
         shutil.copyfile(source/"docent.py",root/"docent.py")
+        module=root/"docent.py"
+        fake=module.read_text()
+        a=fake.index("    script = ",fake.index("def verify_editor"))
+        b=fake.index("def check_receipt",a)
+        module.write_text(fake[:a]+"""    if (Path(__file__).parent/"wrong-editor").exists():raise ValueError("Wrong foreground editor")
+
+"""+fake[b:])
         code=(source/"lens_mcp.py").read_text()
         code=code.replace('inbox = Path.home() / "Library/Application Support/TeachingLens"', 'inbox=Path('+repr(str(base))+')')
         first=code.index("def deliver(")
         last=code.index("for line in sys.stdin:",first)
         code=code[:first]+'''def deliver(name, values):
+    if name=="lesson_read":
+        t=values[0]
+        return {"content":[{"type":"text","text":json.dumps(dict(image="AA==",source="live",matched=True,ticket=t))}]}
+    if name=="lesson_verify":
+        return {"content":[{"type":"text","text":"visible "+values[0]}]}
     if name=="lesson_neighbors":
         assert len(json.loads(values[0]))==3
         return {"content":[{"type":"text","text":"three definitions visible"}]}
     assert name == "lesson_image" and (inbox/"lesson.png").is_file()
     (inbox/"last-test-geometry.json").write_text(values[0])
-    return {"content":[{"type":"text","text":"讲解画面已提交"}]}
+    fault=inbox/"fault"
+    receipt=fault.read_text() if fault.exists() else "presented "+json.loads(values[0])["ticket"]
+    return {"content":[{"type":"text","text":receipt}]}
 
 '''+code[last:]
         server.write_text(code)
@@ -87,6 +101,31 @@ if __name__=="__main__":
         dict(phase="recap",function="main",start=4,end=9,speech="项目函数 twice 负责换算份数。"),
         dict(phase="definition",function="twice",start=3,end=6,speech="每件两份，返回输入件数的两倍。")]
     prepared=c.call("c_plan",scenes=json.dumps(scenes))
+    assert "speech" not in prepared
+    if "--desktop" not in sys.argv:
+        def blocked(fn):
+            try:fn()
+            except (ValueError,RuntimeError):return
+            raise AssertionError("Expected speech gate to block")
+        blocked(lambda:c.call("c_release",ticket=prepared["ticket"]))
+        prepared=c.call("c_step",action="first")
+        token=prepared["ticket"]
+        pixels=c.rpc("tools/call",{"name":"lens_read","arguments":{"ticket":token}})
+        assert pixels["content"][1]["type"]=="image"
+        assert c.call("c_release",ticket=token)["speech"]==scenes[0]["speech"]
+        blocked(lambda:c.call("c_release",ticket=token))
+        for bad in ("queued","presented old-token","Not visible","no renderer acknowledgement"):
+            fault=base/"fault";fault.write_text(bad)
+            blocked(lambda:c.call("c_step",action="first"))
+            assert not (base/"pending-speech.json").exists()
+            fault.unlink()
+        flag=Path(sandbox.name)/"wrong-editor";flag.touch()
+        blocked(lambda:c.call("c_step",action="first"));flag.unlink()
+        prepared=c.call("c_step",action="first")
+        record=base/"pending-speech.json"
+        v=json.loads(record.read_text());v["deadline"]=0;record.write_text(json.dumps(v))
+        blocked(lambda:c.call("c_release",ticket=prepared["ticket"]))
+        prepared=c.call("c_step",action="first")
     frame=(base/"lesson.png").read_bytes()
     for _ in range(100):
         if (base/"lookahead"/(prepared["generation"]+".png")).exists():break
