@@ -30,6 +30,7 @@ schemas = {
     "select": ("Ask the user to drag a screen rectangle.", {})
 }
 
+schemas["c_source_walk"] = ("Teach from verified repository source. Pass an empty function to start at main, then the returned next qualified function on each handoff. Returns the actual body, direct calls, and separate native presentation status.", {"project":docent.TEXT,"function":docent.TEXT})
 schemas.update(docent.TOOLS)
 
 def call(name, args):
@@ -50,6 +51,9 @@ def call(name, args):
         elif not isinstance(v,str):
             raise ValueError(key)
         values.append(str(v))
+    if name=="c_source_walk":
+        import source_walk
+        return source_walk.run(args,inbox,call)
     if name in docent.TOOLS:
         return docent.run(name,args,inbox,call)
     if name == "circle_functions":
