@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import platform
 import socket
 import subprocess
@@ -15,6 +16,20 @@ def unpack(result):
     if result.get("isError"):
         raise ValueError("Lens control failed")
     return json.loads(result["content"][0]["text"])
+
+
+MANDARIN_VOICE = "com.apple.voice.compact.zh-CN.Tingting"
+
+
+def spoken_text(scene):
+    if scene.get("locale","zh-CN")!="zh-CN":
+        raise ValueError("Mandarin narration requires zh-CN")
+    text=scene.get("spoken_text",scene["speech"]).strip()
+    for identifier,reading in sorted(scene.get("readings",{}).items(),key=lambda pair:-len(pair[0])):
+        text=re.sub(r"(?<![A-Za-z0-9_])"+re.escape(identifier)+r"(?![A-Za-z0-9_])",lambda _:reading,text)
+    if not text or re.search(r"[A-Za-z]",text):
+        raise ValueError("Supply a Chinese spoken_text or semantic readings for Latin identifiers")
+    return text
 
 
 class Narrator:
@@ -74,11 +89,14 @@ class Narrator:
             self.prefetch_hits+=1
         else:
             self.discard_ahead()
-            job=self.synthesize(item["scene"]["speech"])
+            job=self.synthesize(item["scene"])
         self.temp,self.audio,self.engine,self.child=job
         self.phase = "synthesizing"
 
-    def synthesize(self,text):
+    def synthesize(self,scene):
+        text=spoken_text(scene)
+        speed=float(scene.get("pace",0.85))
+        if not 0.6<=speed<=1.2:raise ValueError("pace must be 0.6–1.2")
         temp = tempfile.TemporaryDirectory(dir=self.voice)
         audio = Path(temp.name)/"cue.wav"
         model = self.voice/"vits-melo-tts-zh_en"
@@ -87,12 +105,17 @@ class Narrator:
         command = [str(engine),f"--vits-model={model}/model.onnx",f"--vits-tokens={model}/tokens.txt",
                    f"--vits-lexicon={model}/lexicon.txt",f"--vits-dict-dir={model}/dict",
                    "--num-threads=3",f"--output-filename={audio}",text]
-        voice_name = "MeloTTS"
-        if not (model/"model.onnx").is_file() or not engine.is_file():
-            voice_name = "Apple Tingting"
-            audio = Path(temp.name)/"cue.aiff"
-            command = ["/usr/bin/say","-v","Tingting","-o",str(audio),text]
-        proc = subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        if scene.get("voice","tingting")=="melo":
+            voice_name="MeloTTS"
+            command.insert(-1,f"--speed={speed}")
+            proc=subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        elif scene.get("voice","tingting")=="tingting":
+            voice_name=MANDARIN_VOICE
+            command=[str(self.voice/"player"),"synthesize",str(audio),str(speed)]
+            proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            proc.stdin.write(text.encode("utf-8"));proc.stdin.close()
+        else:
+            raise ValueError("Unknown Mandarin voice")
         return temp,audio,voice_name,proc
 
     def event(self, event, token):
@@ -118,11 +141,16 @@ class Narrator:
             self.phase = "playing"
             if len(q["items"])>1:
                 item=q["items"][1]
-                self.ahead=(item,self.synthesize(item["scene"]["speech"]))
+                self.ahead=(item,self.synthesize(item["scene"]))
             return
         if self.child.stdout.read().strip()!=b"didFinishPlaying":
             raise ValueError("Missing native playback completion")
         self.finished += 1
+        record=self.voice/"last-completion.json"
+        temp=record.with_suffix(".tmp")
+        temp.write_text(json.dumps(dict(engine=self.engine,locale="zh-CN",timestamp=time.time(),
+                                        event="audioPlayerDidFinishPlaying")))
+        os.replace(temp,record)
         self.halt(keep_ahead=True)
         result = self.event("ended",self.token)
         if not result.get("finished"):
@@ -158,7 +186,7 @@ class Narrator:
         return self.status()
 
     def status(self):
-        return dict(phase=self.phase,engine=self.engine,completed_callbacks=self.finished,prefetch_hits=self.prefetch_hits,error=self.error)
+        return dict(phase=self.phase,engine=self.engine,locale="zh-CN",completed_callbacks=self.finished,prefetch_hits=self.prefetch_hits,error=self.error)
 
 
 def server(lens):
