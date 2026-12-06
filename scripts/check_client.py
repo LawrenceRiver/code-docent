@@ -235,6 +235,18 @@ if __name__=="__main__":
         blocked(lambda:c.call("c_word_cue",token=turn["token"],ordinal="1",symbol="printf"))
         turn=c.call("c_playback",event="ended",token=turn["token"])
         assert turn["ready"]==4 and "Sentence 0" not in sidebar.read_text() and "Sentence 4" in sidebar.read_text()
+        previous=turn["token"]
+        aside=c.call("c_queue_question",token=previous,index="0")
+        assert aside["index"]==0 and aside["ready"]==4 and "追问中" in sidebar.read_text()
+        blocked(lambda:c.call("c_playback",event="ended",token=previous))
+        blocked(lambda:c.call("c_playback",event="ended",token=aside["token"]))
+        blocked(lambda:c.call("c_playback",event="delivered",token=aside["token"]))
+        turn=c.call("c_playback",event="resume",token=aside["token"])
+        assert turn["index"]==0 and turn["ink"] and turn["speech"]=="Sentence 0"
+        old=turn["token"]
+        turn=c.call("c_playback",event="ended",token=old)
+        assert turn["index"]==1 and turn["speech"]=="Sentence 1"
+        blocked(lambda:c.call("c_playback",event="ended",token=old))
         c.call("c_playback",event="stop",token=turn["token"])
         assert "已停止" in sidebar.read_text() and json.loads((base/"boxes.json").read_text())==[]
     c.close()
