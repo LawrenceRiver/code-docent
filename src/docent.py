@@ -23,6 +23,7 @@ TOOLS = {
     "c_view": ("Only for an explicit detail request: focus zooms into this scene; context restores the full-function view at the same lesson index.",{"mode":{"type":"string","enum":["focus","context"]}}),
     "lens_read": ("Read only the currently displayed lens interior as an MCP image. Pass the fresh scene ticket for live verification before speaking, or an empty ticket to inspect the visible lens without speech. Inspect image and metadata before c_release.", {"ticket":TEXT}),
     "c_release": ("Only immediately before speech: consume the one-use ticket after verifying the foreground editor document and actual rendered scene again. Speak only the returned speech. A failure or expired ticket requires presenting the scene again.",{"ticket":TEXT}),
+    "c_queue_sidebar": ("Prepare a source-based queue, export its current four entries to a local Markdown path and automatically apply only its first native ink mark. Send c_playback ended/skip/stop to update it. An ink receipt does not verify visibility or audio.", {"scenes":TEXT,"markdown":TEXT}),
     "c_queue_prepare": ("Prepare a sentence-level queue on the current project. JSON scenes carry a bound function, phase, inclusive start/end, speech and optional symbol or marks. Clears old ink and returns an opaque ready token.", {"scenes":TEXT}),
     "c_playback": ("Prepare four scene packets with start. Only begin with the ready token presents the first packet. Verify its ticket via lens_read and c_release. On actual playback completion send ended with playback_token; the next packet stays dark until begin. Skip or stop invalidates the old token.", {"event":{"type":"string","enum":["start","begin","ended","skip","stop"]},"token":TEXT}),
     "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Do not speak. Inspect lens_read, then call c_release immediately before speech. In a continuous tour use c_playback for automatic handoffs.", {"action": TEXT}),
@@ -207,13 +208,28 @@ def run(name,args,inbox,send):
         queue_dir=inbox/"speech-queue"
         manifest=queue_dir/"queue.json"
         queued=None
-        if manifest.exists() and name not in {"c_playback","c_queue_prepare","lens_read","c_release"}:
+        if manifest.exists() and name not in {"c_playback","c_queue_prepare","c_queue_sidebar","lens_read","c_release"}:
             raise ValueError("Stop the active speech queue before changing the scene")
-        if name in {"c_playback","c_queue_prepare"}:
-            custom=json.loads(args["scenes"]) if name=="c_queue_prepare" else None
+        if name in {"c_playback","c_queue_prepare","c_queue_sidebar"}:
+            custom=json.loads(args["scenes"]) if name in {"c_queue_prepare","c_queue_sidebar"} else None
             event="start" if custom is not None else args["event"]
             queue=json.loads(manifest.read_text()) if manifest.exists() else {}
             playlist=custom if custom is not None else (state.get("scenes",[]) if event=="start" else queue.get("playlist",[]))
+            sidebar=args.get("markdown") if event=="start" else queue.get("markdown")
+            if sidebar:
+                out=Path(sidebar).expanduser()
+                if not out.is_absolute() or out.suffix.lower()!=".md" or not out.parent.is_dir():
+                    raise ValueError("Choose an absolute local Markdown file")
+            def publish(status):
+                if not sidebar:return
+                rows=["# 讲解队列",""]
+                for j,entry in enumerate(queue["items"]):
+                    cue=entry["scene"]
+                    label=status if j==0 else "已预备"
+                    rows+= [f'**{label}** · `{cue["function"].rsplit(":",1)[0]}:{cue["start"]}–{cue["end"]}`',"",cue["speech"],""]
+                fd,tmp=tempfile.mkstemp(dir=out.parent)
+                with os.fdopen(fd,"w") as stream:stream.write("\n".join(rows))
+                os.replace(tmp,out)
             if custom is not None:
                 if not isinstance(custom,list) or not custom:raise ValueError("Expected a nonempty scene list")
                 for item in custom:
@@ -258,6 +274,9 @@ def run(name,args,inbox,send):
                 cleared=neutral(key) if key else None
                 if event=="start" or event=="stop" or cursor>=len(playlist):
                     shutil.rmtree(queue_dir,ignore_errors=True)
+                    if sidebar and (event=="stop" or cursor>=len(playlist)):
+                        send("annotate",{"boxes":"[]"})
+                        publish("已停止" if event=="stop" else "已结束")
                     if event=="stop":return response(stopped=True,clear_receipt=cleared)
                     if cursor>=len(playlist):return response(finished=True,clear_receipt=cleared)
                 queue_dir.mkdir(exist_ok=True)
@@ -271,7 +290,32 @@ def run(name,args,inbox,send):
                 for frame in queue_dir.glob("*.png"):
                     if int(frame.stem)<cursor:frame.unlink()
                 queue=dict(playlist=playlist,items=items,phase="ready",token=uuid.uuid4().hex)
+                if sidebar:queue["markdown"]=sidebar
                 save_queue()
+                if sidebar:
+                    publish("已预备")
+                    item=items[0]["scene"];key=item["function"];view=state["views"][key]
+                    file=state["defs"][key]["file"]
+                    verify_editor(state["project"],file,state["sources"][file])
+                    neutral(key)
+                    left,top,width,height=scene_bounds(state,dict(item,phase="block"))
+                    symbol=item.get("symbol")
+                    if symbol:
+                        rows=state["sources"][file].splitlines()[item["start"]-1:item["end"]]
+                        offset=next(i for i,row in enumerate(rows) if symbol in row)
+                        row=rows[offset].expandtabs(4)
+                        top+=offset*view["pitch"];height=view["pitch"]
+                        left=view["x"]+row.index(symbol)*view["advance"]
+                        width=len(symbol)*view["advance"]
+                    _,_,w,h,z=json.loads((inbox/"placement.json").read_text())
+                    box=[(left-w/2)*z+w/2,(top-h/2)*z+h/2,width*z,height*z]
+                    receipt=send("annotate",{"boxes":json.dumps([box])})
+                    if receipt.get("isError") or receipt["content"][0]["text"]!="已标注 1 处":
+                        publish("标注未确认")
+                        raise ValueError("Native ink was not acknowledged")
+                    queue["phase"]="active";save_queue()
+                    playback.write_text(queue["token"]);publish("当前 · 原生标注已提交")
+                    return response(ready=len(items),index=cursor,token=queue["token"],ink=True,visibility_verified=False,audio_verified=False)
                 return response(ready=len(items),index=cursor,token=queue["token"],clear_receipt=cleared)
         elif name not in {"lens_read","c_release"}:
             shutil.rmtree(queue_dir,ignore_errors=True)
