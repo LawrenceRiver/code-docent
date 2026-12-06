@@ -23,7 +23,8 @@ TOOLS = {
     "c_view": ("Only for an explicit detail request: focus zooms into this scene; context restores the full-function view at the same lesson index.",{"mode":{"type":"string","enum":["focus","context"]}}),
     "lens_read": ("Read only the currently displayed lens interior as an MCP image. Pass the fresh scene ticket for live verification before speaking, or an empty ticket to inspect the visible lens without speech. Inspect image and metadata before c_release.", {"ticket":TEXT}),
     "c_release": ("Only immediately before speech: consume the one-use ticket after verifying the foreground editor document and actual rendered scene again. Speak only the returned speech. A failure or expired ticket requires presenting the scene again.",{"ticket":TEXT}),
-    "c_playback": ("Continuous tour: start on 开讲, then send ended with the playback_token returned by c_release only on actual end of playback. Interrupt with stop. Each new scene requires lens_read and c_release.", {"event":{"type":"string","enum":["start","ended","stop"]},"token":TEXT}),
+    "c_queue_prepare": ("Prepare a sentence-level queue on the current project. JSON scenes carry a bound function, phase, inclusive start/end, speech and optional symbol or marks. Clears old ink and returns an opaque ready token.", {"scenes":TEXT}),
+    "c_playback": ("Prepare four scene packets with start. Only begin with the ready token presents the first packet. Verify its ticket via lens_read and c_release. On actual playback completion send ended with playback_token; the next packet stays dark until begin. Skip or stop invalidates the old token.", {"event":{"type":"string","enum":["start","begin","ended","skip","stop"]},"token":TEXT}),
     "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Do not speak. Inspect lens_read, then call c_release immediately before speech. In a continuous tour use c_playback for automatic handoffs.", {"action": TEXT}),
     "c_aside": ("Answer a follow-up, example or format question on the same scene. Provide speech and a short system-font note for the reserved blank margin. No cursor advancement.", {"speech": TEXT, "note": TEXT}),
 }
@@ -203,27 +204,75 @@ def run(name,args,inbox,send):
         permit=inbox/"pending-speech.json"
         pending=json.loads(permit.read_text()) if permit.exists() else {}
         playback=inbox/"playback-token"
-        if name=="c_playback":
-            event=args["event"]
-            if event=="ended":
-                if not playback.exists() or not args["token"] or playback.read_text()!=args["token"]:
-                    raise ValueError("Stale playback callback")
-                playback.unlink()
-                if state["index"]+1==len(state["scenes"]):
-                    return {"content":[{"type":"text","text":'{"finished":true}'}]}
-            elif event=="stop":
-                if state:
-                    state["continuous"]=False
-                    tmp=path.with_suffix(".tmp");tmp.write_text(json.dumps(state));os.replace(tmp,path)
-                playback.unlink(missing_ok=True)
-                permit.unlink(missing_ok=True)
-                return {"content":[{"type":"text","text":'{"stopped":true}'}]}
-            elif event!="start":
-                raise ValueError("Unknown playback event")
-            name="c_step"
-            args={"action":"first" if event=="start" else "next"}
-            state["continuous"]=True
-        elif name=="c_step" and args["action"]=="first":
+        queue_dir=inbox/"speech-queue"
+        manifest=queue_dir/"queue.json"
+        queued=None
+        if name in {"c_playback","c_queue_prepare"}:
+            custom=json.loads(args["scenes"]) if name=="c_queue_prepare" else None
+            event="start" if custom is not None else args["event"]
+            queue=json.loads(manifest.read_text()) if manifest.exists() else {}
+            playlist=custom if custom is not None else (state.get("scenes",[]) if event=="start" else queue.get("playlist",[]))
+            if custom is not None:
+                if not isinstance(custom,list) or not custom:raise ValueError("Expected a nonempty scene list")
+                for item in custom:
+                    key=resolve(item["function"],state["defs"]);item["function"]=key
+                    d=state["defs"][key]
+                    if not (key in state["views"] and d["start"]<=item["start"]<=item["end"]<=d["end"] and item["speech"].strip()):
+                        raise ValueError("Invalid queued target or speech")
+            def response(**values):
+                return {"content":[{"type":"text","text":json.dumps(values)}]}
+            def save_queue():
+                tmp=manifest.with_suffix(".tmp");tmp.write_text(json.dumps(queue));os.replace(tmp,manifest)
+            def neutral(key):
+                view=state["views"][key]
+                image=Path(view["image"]).read_bytes()
+                (inbox/"lesson.png").write_bytes(image)
+                definition=state["defs"][key]
+                geometry=dict(bounds=[],ticket=uuid.uuid4().hex,expires=time.time()+12,
+                              target=[state["project"],definition["file"],definition["start"],definition["end"]],
+                              reference=view["image"],sha256=hashlib.sha256(image).hexdigest())
+                if "screenOrigin" in view:geometry["origin"]=view["screenOrigin"]
+                ack=send("lesson_image",{"geometry":json.dumps(geometry)})
+                return ack["content"][0]["text"]
+            if event!="start" and not queue:
+                raise ValueError("No prepared queue")
+            if event not in {"start","stop"} and (not args["token"] or args["token"]!=queue.get("token")):
+                raise ValueError("Stale queue event")
+            if event=="begin":
+                if queue["phase"]!="ready":raise ValueError("Scene already begun")
+                queued=queue["items"][0]
+                state["continuous"]=True
+                queue.update(phase="active",token=uuid.uuid4().hex)
+                save_queue()
+                name="queued_begin"
+            else:
+                if event=="ended" and (queue["phase"]!="active" or not playback.exists() or playback.read_text()!=args["token"]):
+                    raise ValueError("Playback was not released")
+                if event not in {"start","stop","ended","skip"}:raise ValueError("Unknown queue event")
+                permit.unlink(missing_ok=True);playback.unlink(missing_ok=True)
+                cursor=0 if event=="start" else queue["items"][0]["index"]+1
+                key=queue["items"][0]["scene"]["function"] if queue and queue["phase"]=="active" else None
+                if event=="start" and not key:key=state["main"]
+                cleared=neutral(key) if key else None
+                if event=="start" or event=="stop" or cursor>=len(playlist):
+                    shutil.rmtree(queue_dir,ignore_errors=True)
+                    if event=="stop":return response(stopped=True,clear_receipt=cleared)
+                    if cursor>=len(playlist):return response(finished=True,clear_receipt=cleared)
+                queue_dir.mkdir(exist_ok=True)
+                manifest.unlink(missing_ok=True)
+                items=[]
+                for i in range(cursor,min(cursor+4,len(playlist))):
+                    item=playlist[i]
+                    frame=queue_dir/f"{i}.png"
+                    if not frame.exists():render(state,item,"",frame)
+                    items.append(dict(index=i,scene=item))
+                for frame in queue_dir.glob("*.png"):
+                    if int(frame.stem)<cursor:frame.unlink()
+                queue=dict(playlist=playlist,items=items,phase="ready",token=uuid.uuid4().hex)
+                save_queue()
+                return response(ready=len(items),index=cursor,token=queue["token"],clear_receipt=cleared)
+        elif name not in {"lens_read","c_release"}:
+            shutil.rmtree(queue_dir,ignore_errors=True)
             state["continuous"]=False
         if name not in {"lens_read","c_release"}:
             playback.unlink(missing_ok=True)
@@ -258,6 +307,9 @@ def run(name,args,inbox,send):
             check_receipt(receipt,token,"visible",pending["deadline"])
             handoff={}
             if state.get("continuous"):
+                if not manifest.exists():raise ValueError("Queue invalidated")
+                queue=json.loads(manifest.read_text())
+                if queue["phase"]!="active" or queue["token"]!=token:raise ValueError("Stale queue release")
                 playback.write_text(token)
                 handoff["playback_token"]=token
             return {"content":[{"type":"text","text":json.dumps({**handoff,"speech":pending["speech"],"file":file,"lines":pending["lines"],"released":True},ensure_ascii=False)}]}
@@ -321,7 +373,7 @@ def run(name,args,inbox,send):
             elif action=="first": state["index"]=0
             elif action!="repeat": raise ValueError("Unknown action")
         if name not in {"c_view","c_aside"}:state["focus"]=False
-        scene=state["scenes"][state["index"]]
+        scene=queued["scene"] if queued is not None else state["scenes"][state["index"]]
         note=args["note"] if name=="c_aside" else ""
         speech=args["speech"] if name=="c_aside" else scene["speech"]
         target=inbox/"lesson.png"
@@ -334,7 +386,10 @@ def run(name,args,inbox,send):
         cache=inbox/"lookahead"
         cache.mkdir(exist_ok=True)
         prepared=cache/(old_generation+".png")
-        if name=="c_step" and args["action"] in {"next","我懂了"} and prepared.exists():
+        if queued is not None:
+            shutil.copyfile(queue_dir/f"{queued['index']}.png",target)
+            mode="queued"
+        elif name=="c_step" and args["action"] in {"next","我懂了"} and prepared.exists():
             os.replace(prepared,target)
             mode="prefetch-hit"
         else:
@@ -345,11 +400,13 @@ def run(name,args,inbox,send):
         if "screenOrigin" in view:geometry["origin"]=view["screenOrigin"]
         file=state["defs"][scene["function"]]["file"]
         verify_editor(state["project"],file,state["sources"][file])
-        ticket=uuid.uuid4().hex
+        ticket=queue["token"] if queued is not None else uuid.uuid4().hex
         deadline=time.time()+12
         geometry.update(ticket=ticket,sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
                         target=[state["project"],file,scene["start"],scene["end"]],expires=time.time()+12,reference=view["image"])
         ack=send("lesson_image",{"geometry":json.dumps(geometry)})
+        if queued is not None and ack["content"][0]["text"]!="presented "+ticket:
+            return {"content":[{"type":"text","text":json.dumps(dict(presented=False,renderer=ack["content"][0]["text"],lines=[scene["start"],scene["end"]],token=ticket))}]}
         check_receipt(ack,ticket,"presented",deadline)
         state["generation"]=uuid.uuid4().hex
         temp=path.with_suffix(".tmp")
@@ -359,11 +416,11 @@ def run(name,args,inbox,send):
         draft=saved.with_suffix(".tmp");draft.write_text(json.dumps(state,ensure_ascii=False));os.replace(draft,saved)
         for cached in cache.glob("*.png"):
             cached.unlink(missing_ok=True)
-        if state["index"]+1<len(state["scenes"]):
+        if queued is None and state["index"]+1<len(state["scenes"]):
             subprocess.Popen([sys.executable,"-B",__file__,"prepare",str(path),state["generation"]],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
         pending=dict(ticket=ticket,generation=state["generation"],deadline=deadline,file=file,lines=[scene["start"],scene["end"]],speech=speech)
         temp=permit.with_suffix(".tmp");temp.write_text(json.dumps(pending));os.replace(temp,permit)
-        reply=dict(ticket=ticket,preparation=mode,generation=state["generation"],index=state["index"],phase=scene["phase"],function=scene["function"],lines=[scene["start"],scene["end"]],visual="presented")
+        reply=dict(ticket=ticket,preparation=mode,generation=state["generation"],index=queued["index"] if queued is not None else state["index"],phase=scene["phase"],function=scene["function"],lines=[scene["start"],scene["end"]],visual="presented")
         if evidence: reply["evidence"]=evidence
         return {"content":[{"type":"text","text":json.dumps(reply,ensure_ascii=False)}]}
 

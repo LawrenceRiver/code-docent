@@ -173,17 +173,31 @@ if __name__=="__main__":
     assert c.call("c_step",action="repeat")["index"]==3
     assert c.call("c_step",action="first")["phase"]=="overview"
     if "--desktop" not in sys.argv:
+        scenes.insert(2,dict(scenes[1],speech="第二处。"))
+        c.call("c_plan",scenes=json.dumps(scenes))
         turn=c.call("c_playback",event="start",token="")
+        def neutral():
+            return (base/"lesson.png").read_bytes()==Path(views["main.c:main"]["image"]).read_bytes()
+        assert neutral() and turn["ready"]==4
         for index in range(len(scenes)):
-            assert turn["index"]==index
+            assert turn["index"]==index and turn["ready"]==min(4,len(scenes)-index)
+            old=turn["token"]
+            turn=c.call("c_playback",event="begin",token=old)
+            blocked(lambda:c.call("c_playback",event="begin",token=old))
             token=turn["ticket"]
+            if index==1:
+                assert not neutral()
+                turn=c.call("c_playback",event="skip",token=token)
+                assert neutral()
+                blocked(lambda:c.call("c_release",ticket=token))
+                continue
             c.rpc("tools/call",{"name":"lens_read","arguments":{"ticket":token}})
             handoff=c.call("c_release",ticket=token)["playback_token"]
             turn=c.call("c_playback",event="ended",token=handoff)
             blocked(lambda:c.call("c_playback",event="ended",token=handoff))
-        assert turn=={"finished":True}
+        assert turn["finished"]
         turn=c.call("c_playback",event="start",token="")
         c.call("c_playback",event="stop",token="")
-        blocked(lambda:c.call("c_release",ticket=turn["ticket"]))
+        blocked(lambda:c.call("c_playback",event="begin",token=turn["token"]))
     c.close()
     print("Verified discovery, overview, symbol, in-place aside, skip, recap, definition and reload")
