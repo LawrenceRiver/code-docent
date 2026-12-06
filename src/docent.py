@@ -16,14 +16,15 @@ from xml.sax.saxutils import escape
 
 TEXT = {"type": "string"}
 TOOLS = {
-    "c_open": ("Start C mode. Read C sources, headers and example data, resolve main and project definitions. Show all of main, then wait. Use returned evidence to author a short Chinese opening (purpose, inputs, result and one verified example), semantic blocks, a project-function recap and individual definitions via c_plan.", {"project": TEXT}),
+    "c_open": ("Start C mode. Read C sources, headers and example data, resolve main and project definitions. Show all of main. Use returned evidence to author a short Chinese opening (purpose, inputs, result and one verified example), semantic blocks, a project-function recap and individual definitions via c_plan.", {"project": TEXT}),
     "c_bind": ("Bind real editor captures to indexed functions. views is JSON keyed by file:function. Each entry has image (local PNG crop before magnification), anchor (absolute line number), center (that row center y), x (column zero), advance and pitch; coordinates in logical points of the 914-square source crop. Show main after binding.", {"views": TEXT}),
     "c_plan": ("Install project-specific narration, leaving the overview visible. JSON array of scenes {phase, function, start, end, speech, symbol?}. Phases in order: overview, block(s), recap, definition(s). Lines are absolute and inclusive. Use file:function for ambiguous names. Describe business outcomes and distinguish typedefs, enum values, project functions and library calls.", {"scenes": TEXT}),
     "c_neighbors": ("Show three real C definitions simultaneously without advancing. Supply names as a JSON array of three names, one anchor name, or [] for the current function. Adjacent definitions use file order (main file first, remaining paths sorted), then declaration line. Edges backfill. Return via c_view(context).", {"names":TEXT}),
     "c_view": ("Only for an explicit detail request: focus zooms into this scene; context restores the full-function view at the same lesson index.",{"mode":{"type":"string","enum":["focus","context"]}}),
     "lens_read": ("Read only the currently displayed lens interior as an MCP image. Pass the fresh scene ticket for live verification before speaking, or an empty ticket to inspect the visible lens without speech. Inspect image and metadata before c_release.", {"ticket":TEXT}),
     "c_release": ("Only immediately before speech: consume the one-use ticket after verifying the foreground editor document and actual rendered scene again. Speak only the returned speech. A failure or expired ticket requires presenting the scene again.",{"ticket":TEXT}),
-    "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Do not speak. Inspect lens_read, then call c_release immediately before speech. Never advance automatically.", {"action": TEXT}),
+    "c_playback": ("Continuous tour: start on 开讲, then send ended with the playback_token returned by c_release only on actual end of playback. Interrupt with stop. Each new scene requires lens_read and c_release.", {"event":{"type":"string","enum":["start","ended","stop"]},"token":TEXT}),
+    "c_step": ("Move one scene for next/skip/我懂了, return to first, or repeat. Do not speak. Inspect lens_read, then call c_release immediately before speech. In a continuous tour use c_playback for automatic handoffs.", {"action": TEXT}),
     "c_aside": ("Answer a follow-up, example or format question on the same scene. Provide speech and a short system-font note for the reserved blank margin. No cursor advancement.", {"speech": TEXT, "note": TEXT}),
 }
 
@@ -201,6 +202,31 @@ def run(name,args,inbox,send):
         state=json.loads(path.read_text()) if path.exists() else {}
         permit=inbox/"pending-speech.json"
         pending=json.loads(permit.read_text()) if permit.exists() else {}
+        playback=inbox/"playback-token"
+        if name=="c_playback":
+            event=args["event"]
+            if event=="ended":
+                if not playback.exists() or not args["token"] or playback.read_text()!=args["token"]:
+                    raise ValueError("Stale playback callback")
+                playback.unlink()
+                if state["index"]+1==len(state["scenes"]):
+                    return {"content":[{"type":"text","text":'{"finished":true}'}]}
+            elif event=="stop":
+                if state:
+                    state["continuous"]=False
+                    tmp=path.with_suffix(".tmp");tmp.write_text(json.dumps(state));os.replace(tmp,path)
+                playback.unlink(missing_ok=True)
+                permit.unlink(missing_ok=True)
+                return {"content":[{"type":"text","text":'{"stopped":true}'}]}
+            elif event!="start":
+                raise ValueError("Unknown playback event")
+            name="c_step"
+            args={"action":"first" if event=="start" else "next"}
+            state["continuous"]=True
+        elif name=="c_step" and args["action"]=="first":
+            state["continuous"]=False
+        if name not in {"lens_read","c_release"}:
+            playback.unlink(missing_ok=True)
         if name=="lens_read":
             token=args["ticket"]
             if token and (token!=pending.get("ticket") or pending["generation"]!=state.get("generation") or time.time()>pending["deadline"]):
@@ -230,7 +256,11 @@ def run(name,args,inbox,send):
             check_receipt(receipt,token,"visible",pending["deadline"])
             verify_editor(state["project"],file,state["sources"][file])
             check_receipt(receipt,token,"visible",pending["deadline"])
-            return {"content":[{"type":"text","text":json.dumps({"speech":pending["speech"],"file":file,"lines":pending["lines"],"released":True},ensure_ascii=False)}]}
+            handoff={}
+            if state.get("continuous"):
+                playback.write_text(token)
+                handoff["playback_token"]=token
+            return {"content":[{"type":"text","text":json.dumps({**handoff,"speech":pending["speech"],"file":file,"lines":pending["lines"],"released":True},ensure_ascii=False)}]}
         evidence=None
         old_generation=state.get("generation","")
         mode="synchronous"
@@ -327,8 +357,8 @@ def run(name,args,inbox,send):
         library=inbox/"lessons";library.mkdir(exist_ok=True)
         saved=library/(digest(state["project"])+".json")
         draft=saved.with_suffix(".tmp");draft.write_text(json.dumps(state,ensure_ascii=False));os.replace(draft,saved)
-        for file in cache.glob("*.png"):
-            file.unlink(missing_ok=True)
+        for cached in cache.glob("*.png"):
+            cached.unlink(missing_ok=True)
         if state["index"]+1<len(state["scenes"]):
             subprocess.Popen([sys.executable,"-B",__file__,"prepare",str(path),state["generation"]],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
         pending=dict(ticket=ticket,generation=state["generation"],deadline=deadline,file=file,lines=[scene["start"],scene["end"]],speech=speech)

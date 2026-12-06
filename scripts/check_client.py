@@ -172,5 +172,18 @@ if __name__=="__main__":
     c.close();c=Client()
     assert c.call("c_step",action="repeat")["index"]==3
     assert c.call("c_step",action="first")["phase"]=="overview"
+    if "--desktop" not in sys.argv:
+        turn=c.call("c_playback",event="start",token="")
+        for index in range(len(scenes)):
+            assert turn["index"]==index
+            token=turn["ticket"]
+            c.rpc("tools/call",{"name":"lens_read","arguments":{"ticket":token}})
+            handoff=c.call("c_release",ticket=token)["playback_token"]
+            turn=c.call("c_playback",event="ended",token=handoff)
+            blocked(lambda:c.call("c_playback",event="ended",token=handoff))
+        assert turn=={"finished":True}
+        turn=c.call("c_playback",event="start",token="")
+        c.call("c_playback",event="stop",token="")
+        blocked(lambda:c.call("c_release",ticket=turn["ticket"]))
     c.close()
     print("Verified discovery, overview, symbol, in-place aside, skip, recap, definition and reload")
