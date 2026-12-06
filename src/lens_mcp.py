@@ -29,7 +29,7 @@ schemas.update(docent.TOOLS)
 
 def call(name, args):
     if name=="lesson_image":
-        return deliver(name,[])
+        return deliver(name,[args["geometry"]])
     if name not in schemas or set(args) != set(schemas[name][1]):
         raise ValueError("Invalid tool or arguments")
     values = []

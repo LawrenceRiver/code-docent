@@ -48,6 +48,7 @@ if __name__=="__main__":
         last=code.index("for line in sys.stdin:",first)
         code=code[:first]+'''def deliver(name, values):
     assert name == "lesson_image" and (inbox/"lesson.png").is_file()
+    (inbox/"last-test-geometry.json").write_text(values[0])
     return {"content":[{"type":"text","text":"讲解画面已提交"}]}
 
 '''+code[last:]
@@ -82,10 +83,15 @@ if __name__=="__main__":
     for _ in range(100):
         if (base/"lookahead"/(prepared["generation"]+".png")).exists():break
         time.sleep(.03)
+    if "--desktop" not in sys.argv:
+        assert json.loads((base/"last-test-geometry.json").read_text())["bounds"]==[]
     assert frame==(base/"lesson.png").read_bytes()
     assert (base/"lookahead"/(prepared["generation"]+".png")).exists()
     step=c.call("c_step",action="next")
     assert step["phase"]=="block" and step["preparation"]=="prefetch-hit"
+    if "--desktop" not in sys.argv:
+        bounds=json.loads((base/"last-test-geometry.json").read_text())["bounds"]
+        assert bounds[3]==40 and 0<bounds[2]<914
     assert c.call("c_aside",speech="三乘二得六。",note="3 × 2 = 6")["index"]==1
     assert c.call("c_step",action="skip")["phase"]=="recap"
     assert c.call("c_step",action="我懂了")["function"]=="counter.c:twice"

@@ -147,6 +147,74 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     var lastRenderZoom:CGFloat=0
     var animation:Timer?
     var currentZoom:CGFloat=2
+    var lessonTimer:Timer?
+    var overviewOrigin:CGPoint?
+    var lessonBusy=false
+    let lessonSnapshot="last-teaching-frame.plist"
+    struct SavedScene:Codable {let frame:CGRect;let raw:Data;let zoom:CGFloat}
+    func restoreScene(){
+        guard let bytes=try? Data(contentsOf:inbox.appendingPathComponent(lessonSnapshot)),
+              let saved=try? PropertyListDecoder().decode(SavedScene.self,from:bytes),
+              saved.frame.equalTo(panel.frame),saved.zoom==zoom,
+              let source=CIImage(data:saved.raw) else{return}
+        showScene(source,frame:saved.frame)
+    }
+    func showScene(_ source:CIImage,frame:CGRect){
+        let density=source.extent.width/frame.width
+        guard let pixels=optics.render(source,outer:source.extent,band:band*density,zoom:zoom) else{return}
+        frozen=source;frozenFrame=frame;currentZoom=zoom;lastRenderZoom=zoom
+        img.imageScaling = .scaleNone;img.image=NSImage(cgImage:pixels,size:frame.size)
+    }
+    func commitScene(_ options:String,reply:URL){
+        func finish(_ text:String){try? Data(text.utf8).write(to:reply,options:.atomic);lessonBusy=false}
+        guard let d=options.data(using:.utf8),let geometry=try? JSONSerialization.jsonObject(with:d) as? [String:[CGFloat]],
+              let bounds=geometry["bounds"],let data=try? Data(contentsOf:inbox.appendingPathComponent("lesson.png")),
+              let source=CIImage(data:data) else{finish("Invalid teaching frame");return}
+        let baseURL=inbox.appendingPathComponent("teaching-origin.json")
+        let saved=(try? Data(contentsOf:baseURL)).flatMap{try? JSONDecoder().decode(CGPoint.self,from:$0)}
+        var origin=overviewOrigin ?? saved ?? panel.frame.origin
+        if let loc=geometry["origin"],loc.count==2,let main=NSScreen.screens.first {
+            origin=CGPoint(x:loc[0],y:main.frame.maxY-loc[1]-914)
+        }
+        overviewOrigin=origin
+        try? JSONEncoder().encode(origin).write(to:baseURL,options:.atomic)
+        let base=CGRect(origin:origin,size:CGSize(width:914,height:914))
+        var target=base
+        if bounds.count==4 {
+            let mid=CGPoint(x:base.minX+bounds[0]+bounds[2]/2,y:base.maxY-bounds[1]-bounds[3]/2)
+            let w=ceil(bounds[2]*zoom+16+2*band),h=ceil(bounds[3]*zoom+16+2*band)
+            target=CGRect(x:round(mid.x-w/2),y:round(mid.y-h/2),width:w,height:h)
+        }
+        let start=panel.frame,begin=ProcessInfo.processInfo.systemUptime
+        lessonBusy=true
+        animation?.invalidate()
+        func display(_ frame:CGRect){
+            if !panel.frame.equalTo(frame){setFrame(frame)}
+            let scale=source.extent.width/914
+            let crop=frame.offsetBy(dx:-base.minX,dy:-base.minY).applying(CGAffineTransform(scaleX:scale,y:scale))
+            let area=source.clampedToExtent().cropped(to:crop)
+            showScene(area,frame:frame)
+        }
+        if !panel.isVisible{panel.orderFrontRegardless()}
+        func complete(){
+            display(target);panel.displayIfNeeded()
+            let density=source.extent.width/914
+            let crop=target.offsetBy(dx:-base.minX,dy:-base.minY).applying(CGAffineTransform(scaleX:density,y:density))
+            if let raw=optics.context.pngRepresentation(of:source.clampedToExtent().cropped(to:crop),format:.RGBA8,colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!) {
+                try? PropertyListEncoder().encode(SavedScene(frame:target,raw:raw,zoom:zoom)).write(to:inbox.appendingPathComponent(lessonSnapshot),options:.atomic)
+            }
+            try? JSONEncoder().encode([target.minX,target.minY,target.width,target.height,zoom]).write(to:inbox.appendingPathComponent("placement.json"),options:.atomic)
+            finish("讲解画面已提交")
+        }
+        if start.equalTo(target){complete();return}
+        lessonTimer=Timer.scheduledTimer(withTimeInterval:1/60,repeats:true){timer in MainActor.assumeIsolated{
+            let t=min(1,(ProcessInfo.processInfo.systemUptime-begin)/0.32)
+            if t>=1 {timer.invalidate();complete();return}
+            let a=t*t*(3-2*t)
+            func mix(_ x:CGFloat,_ y:CGFloat)->CGFloat{x+(y-x)*a}
+            display(CGRect(x:mix(start.minX,target.minX),y:mix(start.minY,target.minY),width:mix(start.width,target.width),height:mix(start.height,target.height)))
+        }}
+    }
     func transition(to frame:CGRect){
         animation?.invalidate()
         let start=panel.frame, time=ProcessInfo.processInfo.systemUptime
@@ -243,6 +311,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             strip.collectionBehavior=panel.collectionBehavior
             strip.orderFrontRegardless()
         }
+        restoreScene()
         panel.orderFrontRegardless()
         DistributedNotificationCenter.default().addObserver(self,selector:#selector(command(_:)),name:control,object:nil)
         Timer.scheduledTimer(withTimeInterval:1/30,repeats:true){[weak self] _ in Task { @MainActor in await self?.refresh() }}
@@ -252,11 +321,17 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     let inbox=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/TeachingLens")
     func receive(){
         for w in strips {(w.contentView as? DragStrip)?.updatePin()}
+        guard !lessonBusy else{return}
         let fm=FileManager.default
         guard let files=try? fm.contentsOfDirectory(at:inbox,includingPropertiesForKeys:nil) else{return}
         for file in files.filter({$0.pathExtension=="request"}).sorted(by:{$0.path<$1.path}) {
             guard let data=try? Data(contentsOf:file),let args=try? JSONDecoder().decode([String].self,from:data) else{continue}
 
+            if args.first=="lesson_image",args.count==2 {
+                try? fm.removeItem(at:file)
+                commitScene(args[1],reply:file.deletingPathExtension().appendingPathExtension("reply"))
+                return
+            }
             command(Notification(name:control,userInfo:["args":args]))
             var result=status
             if args.first=="region" && !CGPreflightScreenCaptureAccess(){result += " · 需要屏幕录制权限";status=result}
@@ -285,17 +360,6 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
             let behavior:NSWindow.CollectionBehavior = a[1]=="all" ? [.canJoinAllSpaces,.fullScreenAuxiliary] : [.managed,.fullScreenNone]
             for w in [panel]+strips+picks {w.collectionBehavior=behavior}
             status="mode="+a[1]+" flags="+String(panel.collectionBehavior.rawValue)+" components="+String(([panel]+strips+picks).filter{$0.collectionBehavior==behavior}.count)
-        case "lesson_image":
-            let url=inbox.appendingPathComponent("lesson.png")
-            guard let data=try? Data(contentsOf:url),let source=CIImage(data:data) else{status="讲解图片读取失败";return}
-            let density=source.extent.width/panel.frame.width
-            guard let pixels=optics.render(source,outer:source.extent,band:band*density,zoom:zoom) else{status="透镜渲染失败";return}
-            frozen=source;frozenFrame=panel.frame;currentZoom=zoom;lastRenderZoom=zoom
-            ink.boxes=[];img.imageScaling = .scaleNone
-            img.image=NSImage(cgImage:pixels,size:panel.frame.size)
-            if !panel.isVisible {panel.orderFrontRegardless()}
-            panel.displayIfNeeded()
-            status="讲解画面已提交"
         case "snapshot":
             img.imageScaling = .scaleNone
             ink.boxes=[]
@@ -347,6 +411,7 @@ class KeyPanel:NSPanel {override var canBecomeKey:Bool {true}}
     func lock(_ r:CGRect,_ s:NSScreen){guard let id=s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else{return};display=id.uint32Value;region=r;filter=nil;revision += 1;transition(to:r.offsetBy(dx:s.frame.minX,dy:s.frame.minY).insetBy(dx:-band,dy:-band));status="已锁定区域"}
 
     func refresh() async {
+        if lessonBusy{return}
         if let source=frozen {
             if panel.frame != frozenFrame {frozen=nil;img.image=nil;ink.boxes=[]}
             else {

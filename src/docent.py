@@ -94,6 +94,22 @@ def validate(scenes, state):
             if not any(s["symbol"] in x for x in lines[s["start"]-1:s["end"]]):
                 raise ValueError("Symbol does not occur in block")
 
+def scene_bounds(state,scene,note=""):
+    """Source ink bounds in the original editor crop, before the lens optics."""
+    if scene["phase"] in {"overview","recap"}:
+        return []
+    definition=state["defs"][scene["function"]]
+    rows=state["sources"][definition["file"]].splitlines()
+    view=state["views"][scene["function"]]
+    start,end=scene["start"],scene["end"]
+    selected=[row.expandtabs(4).rstrip() for row in rows[start-1:end]]
+    visible=[row for row in selected if row.strip()]
+    left=view["x"]+min((len(row)-len(row.lstrip()) for row in visible),default=0)*view["advance"]
+    right=view["x"]+max(map(len,selected),default=1)*view["advance"]
+    top=view["center"]+(start-view["anchor"]-0.5)*view["pitch"]
+    bottom=top+(end-start+1)*view["pitch"]
+    return [left,top,max(1,right-left),bottom-top]
+
 def render(state,scene,note,target):
     d=state["defs"][scene["function"]]
     lines=state["sources"][d["file"]].splitlines()
@@ -116,8 +132,9 @@ def render(state,scene,note,target):
         top=row_y(first)-pitch/2
         bottom=row_y(last)+pitch/2
         if top<66 or bottom>848:raise ValueError("Semantic block outside the clear capture area; bind a better view or shorten the semantic range")
-        right=min(842,x0+max(len(lines[i-1].expandtabs(4)) for i in range(first,last+1))*advance+7)
-        svg.append(f'<rect x="{x0-7}" y="{top}" width="{right-x0+7}" height="{bottom-top}" rx="5" fill="#ffd87a" fill-opacity=".055" stroke="#eec57b" stroke-width="1.2"/>')
+        left,_,width,_=scene_bounds(state,scene)
+        right=left+width+4
+        svg.append(f'<rect x="{left-4}" y="{top}" width="{right-left+4}" height="{bottom-top}" rx="5" fill="#ffd87a" fill-opacity=".055" stroke="#eec57b" stroke-width="1.2"/>')
     marks=scene.get("marks",[]) or ([{"kind":"box","symbol":scene["symbol"]}] if scene.get("symbol") else [])
     for mark in marks:
         sym=mark["symbol"]
@@ -136,10 +153,13 @@ def render(state,scene,note,target):
         if len(note)>32 or "\n" in note:raise ValueError("Margin note must fit on one line")
         need=len(note)*13+16
         spot=None
-        for line in sorted(range(1,len(lines)+1),key=lambda i:abs(i-first)):
+        limits=scene_bounds(state,scene)
+        margin_left,margin_right=(limits[0],limits[0]+limits[2]) if limits else (460,838)
+        candidates=range(first,last+1) if limits else range(1,len(lines)+1)
+        for line in sorted(candidates,key=lambda i:abs(i-first)):
             cy=row_y(line)
-            left=max(460,x0+len(lines[line-1].expandtabs(4))*advance+22)
-            if 80<cy<835 and left+need<838:
+            left=max(margin_left,x0+len(lines[line-1].expandtabs(4))*advance+8)
+            if 72<cy<842 and left+need<=margin_right:
                 spot=(left,cy+4);break
         if not spot:raise ValueError("No blank margin fits the note; shorten it")
         svg.append(f'<text x="{spot[0]}" y="{spot[1]}" font-family="Kaiti SC,STKaiti,cursive" font-size="13" fill="#8de1cf">{escape(note)}</text>')
@@ -205,7 +225,10 @@ def run(name,args,inbox,send):
         else:
             render(state,scene,note,target)
             if old_generation: mode="fallback" if name=="c_step" and args["action"]=="next" else "invalidated"
-        ack=send("lesson_image",{})
+        geometry={"bounds":scene_bounds(state,scene,note)}
+        view=state["views"][scene["function"]]
+        if "screenOrigin" in view:geometry["origin"]=view["screenOrigin"]
+        ack=send("lesson_image",{"geometry":json.dumps(geometry)})
         if ack.get("isError") or ack["content"][0]["text"]!="讲解画面已提交":
             raise RuntimeError("Renderer did not acknowledge the lesson")
         state["generation"]=uuid.uuid4().hex
