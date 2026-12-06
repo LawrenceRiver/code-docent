@@ -198,6 +198,24 @@ if __name__=="__main__":
             turn=c.call("c_playback",event="ended",token=handoff)
             blocked(lambda:c.call("c_playback",event="ended",token=handoff))
         assert turn["finished"]
+        custom=[dict(scenes[1],speech=f"Sentence {i}") for i in range(5)]
+        for rejected in ("Not visible","queued","presented another-cue"):
+            ready=c.call("c_queue_prepare",scenes=json.dumps(custom))
+            assert ready["ready"]==4 and neutral() and "speech" not in ready
+            (base/"fault").write_text(rejected)
+            failed=c.call("c_playback",event="begin",token=ready["token"])
+            assert failed["presented"] is False and "speech" not in failed
+            assert not (base/"pending-speech.json").exists()
+            blocked(lambda:c.call("c_release",ticket=failed["token"]))
+            (base/"fault").unlink()
+            c.call("c_playback",event="stop",token=failed["token"])
+            assert neutral()
+        ready=c.call("c_queue_prepare",scenes=json.dumps(custom))
+        assert neutral() and len(list((base/"speech-queue").glob("*.png")))==4
+        active=c.call("c_playback",event="begin",token=ready["token"])
+        assert not neutral() and "speech" not in active
+        blocked(lambda:c.call("c_release",ticket=active["ticket"]))
+        c.call("c_playback",event="stop",token=active["ticket"])
         turn=c.call("c_playback",event="start",token="")
         c.call("c_playback",event="stop",token="")
         blocked(lambda:c.call("c_playback",event="begin",token=turn["token"]))
